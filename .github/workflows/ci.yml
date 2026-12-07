@@ -1,0 +1,82 @@
+name: DoubtSolver AI CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Typecheck, Build, Tests & Security Scan
+    runs-on: ubuntu-latest
+    env:
+      NODE_ENV: test
+      FRONTEND_URL: http://localhost:5173
+      PILOT_GEMINI_DISABLED: 'true'
+      AI_PROVIDER: demo
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Setup Python 3.12 for OCR worker syntax checks
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck (shared, backend, frontend)
+        run: npm run typecheck
+
+      - name: Build production bundles (shared, backend, frontend)
+        run: npm run build
+
+      - name: Frontend Vitest suite
+        run: npm run test --workspace=apps/frontend
+
+      - name: Backend Vitest suite (mock/demo AI; local Python PaddleOCR inference excluded on lightweight PR runner)
+        working-directory: apps/backend
+        run: npx vitest run --exclude src/tests/paddle-ocr-pilot.test.ts
+
+      - name: Python OCR worker syntax & AST check
+        run: python3 -m py_compile apps/backend/scripts/paddle_ocr_worker.py
+
+      - name: Verify zero Gemini SDKs or endpoints in active runtime code
+        run: |
+          if grep -rnE "@google/genai|@google/generative-ai|GoogleGenAI|generativelanguage\.googleapis\.com" apps/backend/src apps/frontend/src --exclude-dir=tests --exclude-dir=migrations; then
+            echo "ERROR: Prohibited Gemini SDK or endpoint reference detected!"
+            exit 1
+          fi
+          echo "Zero-Gemini runtime check passed."
+
+      - name: Secret leak check in frontend source and bundle
+        run: |
+          if grep -rnE "GEMINI_API_KEY|SUPABASE_SECRET_KEY|SUPABASE_SERVICE_ROLE_KEY|OPENAI_API_KEY|CUSTOM_LLM_API_KEY|sb_secret_[A-Za-z0-9_-]{10,}|AIza[0-9A-Za-z_-]{20,}|sk-[A-Za-z0-9_-]{20,}" apps/frontend/src apps/frontend/dist; then
+            echo "ERROR: Potential secret leaked into frontend files!"
+            exit 1
+          fi
+          echo "Frontend secret check passed."
+
+      - name: Verify sensitive files (.env, .csv, private keys) are not tracked in git
+        run: |
+          if git ls-files | grep -E '((^|/)\.env($|\.)|\.csv$|\.pem$|\.key$|\.p12$|\.pfx$)' | grep -v '\.env\.example$'; then
+            echo "ERROR: A sensitive file (.env, .csv, or private key) is tracked in git!"
+            exit 1
+          fi
+          echo "Git tracked-file hygiene check passed."

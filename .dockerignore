@@ -1,0 +1,14 @@
+.git
+.github
+node_modules
+.venv-ocr
+.venv
+venv
+dist
+build
+*.log
+*.csv
+.env
+.env.*
+apps/*/.env
+apps/*/.env.*

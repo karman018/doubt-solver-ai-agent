@@ -1,0 +1,50 @@
+name: DoubtSolver AI CD (Staging Template - Inactive Until Configured)
+
+# Deployment remains manual (`workflow_dispatch`) until you configure GitHub
+# Environment `staging`, add deployment secrets, and approve automated staging deploys.
+# To auto-deploy to Staging after CI passes on `main`, uncomment the `workflow_run` block below.
+
+on:
+  workflow_dispatch:
+  # workflow_run:
+  #   workflows: ["DoubtSolver AI CI"]
+  #   types: [completed]
+  #   branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-staging:
+    name: Staging Deployment Gate (Manual / Safe Dry Gate)
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install & Build Release Artifacts
+        run: |
+          npm ci
+          npm run build
+
+      - name: Verify Staging Deploy Secrets Are Configured
+        env:
+          STAGING_BACKEND_DEPLOY_HOOK: ${{ secrets.STAGING_BACKEND_DEPLOY_HOOK }}
+          STAGING_FRONTEND_DEPLOY_HOOK: ${{ secrets.STAGING_FRONTEND_DEPLOY_HOOK }}
+        run: |
+          if [ -z "$STAGING_BACKEND_DEPLOY_HOOK" ] || [ -z "$STAGING_FRONTEND_DEPLOY_HOOK" ]; then
+            echo "STAGING DEPLOY SKIPPED: Configure STAGING_BACKEND_DEPLOY_HOOK and STAGING_FRONTEND_DEPLOY_HOOK in GitHub Environment 'staging' before activating automatic deploys."
+            exit 0
+          fi
+          echo "Staging hooks present. Triggering controlled staging deployment..."
+          curl -fsSL -X POST "$STAGING_BACKEND_DEPLOY_HOOK" >/dev/null
+          curl -fsSL -X POST "$STAGING_FRONTEND_DEPLOY_HOOK" >/dev/null
+          echo "Staging deployment hooks triggered."
