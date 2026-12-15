@@ -59,6 +59,9 @@ describe('Master Pilot Readiness — Gemini Removal, Registry, Circuit Breaker, 
     demoStore.platformAiSettings = { ...DEFAULT_PLATFORM_AI_SETTINGS };
     delete process.env.OPENAI_API_KEY;
     delete process.env.GEMINI_API_KEY;
+    delete process.env.CUSTOM_LLM_API_KEY;
+    delete process.env.CUSTOM_LLM_BASE_URL;
+    delete process.env.CUSTOM_LLM_MODEL_HARD;
   });
 
   it('prevents reintroduction of Gemini SDKs or endpoints across active backend & frontend code (Phase 2)', () => {
@@ -142,6 +145,24 @@ describe('Master Pilot Readiness — Gemini Removal, Registry, Circuit Breaker, 
 
     recordProviderSuccess('openai');
     expect(isProviderCircuitOpen('openai')).toBe(false);
+
+    // Direct Anthropic OpenAI-compatible gateway defaults Hard tier to Claude automatically
+    process.env.CUSTOM_LLM_API_KEY = 'sk-ant-test-key';
+    process.env.CUSTOM_LLM_BASE_URL = 'https://api.anthropic.com/v1';
+    delete process.env.CUSTOM_LLM_MODEL_HARD;
+    const hardClaudePlan = buildRoutingPlan({
+      newMessage: 'Derive Gauss law and prove Maxwell curl equations.',
+      subjectName: 'Physics',
+      classLevel: 12,
+      hasImage: false,
+      explanationMode: 'exam',
+      language: 'english',
+    });
+    expect(hardClaudePlan.candidates[0]).toMatchObject({
+      provider: 'custom_openai',
+      model: 'claude-sonnet-4-20250514',
+      tier: 'hard',
+    });
   });
 
   it('enforces budget reservation, reconciliation, concurrency cap, and fail-closed DB outages (Phase 8)', async () => {

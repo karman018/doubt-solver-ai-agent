@@ -244,9 +244,18 @@ export function buildRoutingPlan(
   const openaiMedium = process.env.OPENAI_MODEL_MEDIUM || process.env.OPENAI_MODEL || 'gpt-4o-mini';
   const openaiHard = process.env.OPENAI_MODEL_HARD || 'gpt-4o';
 
+  const customBaseUrl = (process.env.CUSTOM_LLM_BASE_URL || '').toLowerCase();
+  const inferredClaudeHardModel = customBaseUrl.includes('anthropic.com')
+    ? 'claude-sonnet-4-20250514'
+    : customBaseUrl.includes('openrouter.ai')
+      ? 'anthropic/claude-sonnet-4'
+      : '';
   const customEasy = process.env.CUSTOM_LLM_MODEL_EASY || process.env.CUSTOM_LLM_MODEL || '';
   const customMedium = process.env.CUSTOM_LLM_MODEL_MEDIUM || process.env.CUSTOM_LLM_MODEL || '';
-  const customHard = process.env.CUSTOM_LLM_MODEL_HARD || process.env.CUSTOM_LLM_MODEL || '';
+  const customHard =
+    process.env.CUSTOM_LLM_MODEL_HARD ||
+    process.env.CUSTOM_LLM_MODEL ||
+    inferredClaudeHardModel;
   const customSupportsVision = (process.env.CUSTOM_LLM_SUPPORTS_VISION || 'false').toLowerCase() === 'true';
 
   const candidates: ModelCandidate[] = [];
