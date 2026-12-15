@@ -103,6 +103,8 @@ export const authApi = {
       trimmed.includes('@') ? { email: trimmed, password } : { identifier: trimmed, password }
     );
   },
+  signup: (payload: { fullName: string; email: string; password: string; classLevel: 11 | 12 }) =>
+    api.post('/auth/signup', payload),
   changePassword: (currentPassword: string, newPassword: string) =>
     api.post('/auth/change-password', { currentPassword, newPassword }),
   confirmRecovery: (payload: {

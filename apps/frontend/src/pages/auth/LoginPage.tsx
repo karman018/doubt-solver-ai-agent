@@ -14,6 +14,9 @@ interface RecoveryState {
 export default function LoginPage() {
   const navigate = useNavigate();
   const { user, setAuth } = useAuthStore();
+  const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
+  const [fullName, setFullName] = useState('');
+  const [classLevel, setClassLevel] = useState<11 | 12>(11);
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -112,8 +115,16 @@ export default function LoginPage() {
     setLoading(true);
 
     try {
-      const res = await authApi.login(email, password);
+      const res =
+        authMode === 'signup'
+          ? await authApi.signup({ fullName, email, password, classLevel })
+          : await authApi.login(email, password);
       const { data } = res.data;
+      if (!data?.session?.access_token) {
+        setNotice(res.data?.message || 'Account created cleanly. Please sign in.');
+        setAuthMode('login');
+        return;
+      }
 
       setAuth(
         {
@@ -216,8 +227,42 @@ export default function LoginPage() {
           </div>
 
           <div className="bg-white rounded-2xl shadow-sm border border-gray-100 p-8">
-            <h2 className="text-2xl font-bold text-gray-900 mb-1">Welcome back</h2>
-            <p className="text-gray-500 text-sm mb-6">Sign in to continue learning</p>
+            <h2 className="text-2xl font-bold text-gray-900 mb-1">
+              {authMode === 'signup' ? 'Create student account' : 'Welcome back'}
+            </h2>
+            <p className="text-gray-500 text-sm mb-4">
+              {authMode === 'signup'
+                ? 'Start solving GSEB Class 11 & 12 Science doubts with Gemini'
+                : 'Sign in to continue learning'}
+            </p>
+            {!recoveryState && (
+              <div className="grid grid-cols-2 gap-1 p-1 mb-5 bg-gray-100 rounded-xl text-xs font-medium">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('login');
+                    setError('');
+                  }}
+                  className={`py-1.5 rounded-lg transition-colors ${
+                    authMode === 'login' ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-600'
+                  }`}
+                >
+                  Sign In
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('signup');
+                    setError('');
+                  }}
+                  className={`py-1.5 rounded-lg transition-colors ${
+                    authMode === 'signup' ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-600'
+                  }`}
+                >
+                  Student Sign Up
+                </button>
+              </div>
+            )}
 
             {notice && (
               <div className="mb-4 flex items-start gap-2 bg-green-50 text-green-700 rounded-xl p-3 text-sm">
@@ -273,17 +318,48 @@ export default function LoginPage() {
               </form>
             ) : (
             <form onSubmit={handleSubmit} className="space-y-4">
+              {authMode === 'signup' && (
+                <>
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-1.5">
+                      Full Name
+                    </label>
+                    <input
+                      type="text"
+                      value={fullName}
+                      onChange={(e) => setFullName(e.target.value)}
+                      required
+                      minLength={2}
+                      placeholder="Your name"
+                      className="w-full px-4 py-2.5 rounded-xl border border-gray-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-1.5">
+                      Class
+                    </label>
+                    <select
+                      value={classLevel}
+                      onChange={(e) => setClassLevel(Number(e.target.value) === 12 ? 12 : 11)}
+                      className="w-full px-4 py-2.5 rounded-xl border border-gray-200 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    >
+                      <option value={11}>Class 11 Science</option>
+                      <option value={12}>Class 12 Science</option>
+                    </select>
+                  </div>
+                </>
+              )}
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-1.5">
-                  Email or School Login ID
+                  {authMode === 'signup' ? 'Email Address' : 'Email or School Login ID'}
                 </label>
                 <input
-                  type="text"
+                  type={authMode === 'signup' ? 'email' : 'text'}
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   autoComplete="username"
                   required
-                  placeholder="you@school.edu or school login ID"
+                  placeholder={authMode === 'signup' ? 'student@example.com' : 'you@school.edu or school login ID'}
                   className="w-full px-4 py-2.5 rounded-xl border border-gray-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all placeholder-gray-400"
                 />
               </div>
@@ -306,8 +382,8 @@ export default function LoginPage() {
                     type={showPassword ? 'text' : 'password'}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
-                    autoComplete="current-password"
-                    minLength={6}
+                    autoComplete={authMode === 'signup' ? 'new-password' : 'current-password'}
+                    minLength={authMode === 'signup' ? 8 : 6}
                     required
                     placeholder="••••••••"
                     className="w-full px-4 py-2.5 pr-11 rounded-xl border border-gray-200 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent transition-all placeholder-gray-400"
@@ -337,10 +413,10 @@ export default function LoginPage() {
                 {loading ? (
                   <>
                     <Loader2 size={16} className="animate-spin" />
-                    Signing in...
+                    {authMode === 'signup' ? 'Creating account...' : 'Signing in...'}
                   </>
                 ) : (
-                  'Sign In'
+                  authMode === 'signup' ? 'Create Account' : 'Sign In'
                 )}
               </button>
             </form>

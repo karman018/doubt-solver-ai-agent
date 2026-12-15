@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Request, Response } from 'express';
 import { normalizeCanonicalRole } from '@doubtsolver/shared';
 import { supabase, isDemoMode, createSupabasePublicClient } from '../db/client';
@@ -832,5 +833,184 @@ export async function switchSchoolContext(req: Request, res: Response) {
   } catch (err) {
     console.error('[Auth switchSchoolContext]', err instanceof Error ? err.message : 'Error');
     return res.status(500).json({ success: false, error: 'Failed to switch school context' });
+  }
+}
+
+export async function signup(req: Request, res: Response) {
+  if ((process.env.ALLOW_PUBLIC_SIGNUP || 'true').toLowerCase() === 'false') {
+    return res.status(403).json({
+      success: false,
+      error: 'Public student signup is disabled on this deployment.',
+    });
+  }
+
+  const { fullName, email, password, classLevel = 11 } = req.body as {
+    fullName: string;
+    email: string;
+    password: string;
+    classLevel?: 11 | 12;
+  };
+  const normalizedEmail = email.trim().toLowerCase();
+  const safeClass: 11 | 12 = classLevel === 12 ? 12 : 11;
+
+  if (isDemoMode) {
+    if (process.env.NODE_ENV === 'production') {
+      return res.status(503).json({
+        success: false,
+        error: 'Demo signup is disabled in production. Configure Supabase credentials.',
+      });
+    }
+    const exists = demoStore.users.some((u) => u.email.toLowerCase() === normalizedEmail);
+    if (exists) {
+      return res.status(409).json({ success: false, error: 'An account with this email already exists.' });
+    }
+    const newId = `demo-stu-${crypto.randomUUID().slice(0, 8)}`;
+    const nowIso = new Date().toISOString();
+    const newUser = {
+      id: newId,
+      email: normalizedEmail,
+      fullName: fullName.trim(),
+      role: 'student' as const,
+      schoolId: DEMO_SCHOOL.id,
+      classLevel: safeClass,
+      languagePreference: 'auto' as const,
+      isActive: true,
+      mustChangePassword: false,
+      createdAt: nowIso,
+    };
+    demoStore.users.push(newUser);
+    demoStore.demoPasswords.set(newId, password);
+    const token = `demo-user:${newId}`;
+    markTokenIssuedOnLogin(token);
+
+    return res.status(201).json({
+      success: true,
+      data: {
+        isDemo: true,
+        session: { access_token: token, refresh_token: null, expires_at: null },
+        user: {
+          id: newId,
+          email: normalizedEmail,
+          profile: {
+            ...newUser,
+            canonicalRole: normalizeCanonicalRole('student'),
+            memberships: [],
+          },
+        },
+        school: { ...DEMO_SCHOOL, ...demoStore.schoolSettings },
+      },
+      message: 'Student account created cleanly in Demo Mode.',
+    });
+  }
+
+  try {
+    const publicClient = createSupabasePublicClient();
+    if (!publicClient || !supabase) {
+      return res.status(503).json({
+        success: false,
+        error: 'Supabase authentication is not configured on the backend.',
+      });
+    }
+
+    const { data: existingProfile } = await supabase
+      .from('profiles')
+      .select('id')
+      .ilike('email', normalizedEmail)
+      .maybeSingle();
+    if (existingProfile) {
+      return res.status(409).json({ success: false, error: 'An account with this email already exists.' });
+    }
+
+    let { data: defaultSchool } = await supabase
+      .from('schools')
+      .select('*')
+      .order('created_at', { ascending: true })
+      .limit(1)
+      .maybeSingle();
+
+    if (!defaultSchool) {
+      const { data: createdSchool, error: sErr } = await supabase
+        .from('schools')
+        .insert({ name: 'DoubtSolver Academic Workspace', board: 'GSEB', medium: 'English', status: 'active' })
+        .select('*')
+        .single();
+      if (sErr || !createdSchool) throw sErr || new Error('Failed to create default academic workspace');
+      defaultSchool = createdSchool;
+    }
+
+    const { data: authCreated, error: createErr } = await supabase.auth.admin.createUser({
+      email: normalizedEmail,
+      password,
+      email_confirm: true,
+    });
+    if (createErr || !authCreated.user) {
+      const msg = createErr?.message || 'Unable to create user account.';
+      const status = /already/i.test(msg) ? 409 : 400;
+      return res.status(status).json({ success: false, error: msg });
+    }
+
+    const userId = authCreated.user.id;
+    const schoolId = String(defaultSchool.id);
+    const { error: profErr } = await supabase.from('profiles').insert({
+      id: userId,
+      school_id: schoolId,
+      role: 'student',
+      full_name: fullName.trim(),
+      email: normalizedEmail,
+      language_preference: 'auto',
+      is_active: true,
+      must_change_password: false,
+    });
+    if (profErr) throw profErr;
+
+    await supabase.from('student_profiles').insert({
+      id: userId,
+      class_level: safeClass,
+    });
+
+    const { data: signedIn, error: signErr } = await publicClient.auth.signInWithPassword({
+      email: normalizedEmail,
+      password,
+    });
+    if (signErr || !signedIn.session) {
+      return res.status(201).json({
+        success: true,
+        message: 'Account created cleanly. Please sign in with your email and password.',
+      });
+    }
+
+    markTokenIssuedOnLogin(signedIn.session.access_token);
+    return res.status(201).json({
+      success: true,
+      data: {
+        isDemo: false,
+        session: {
+          access_token: signedIn.session.access_token,
+          refresh_token: signedIn.session.refresh_token,
+          expires_at: signedIn.session.expires_at ?? null,
+        },
+        user: {
+          id: userId,
+          email: normalizedEmail,
+          profile: {
+            id: userId,
+            email: normalizedEmail,
+            schoolId,
+            role: 'student',
+            canonicalRole: normalizeCanonicalRole('student'),
+            fullName: fullName.trim(),
+            classLevel: safeClass,
+            languagePreference: 'auto',
+            isActive: true,
+            mustChangePassword: false,
+            memberships: [],
+          },
+        },
+        school: mapSchoolRow(defaultSchool as Record<string, unknown>),
+      },
+    });
+  } catch (err) {
+    console.error('[Auth signup]', err instanceof Error ? err.message : 'Signup error');
+    return res.status(500).json({ success: false, error: 'Failed to register student account.' });
   }
 }

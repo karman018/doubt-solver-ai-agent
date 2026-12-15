@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { rateLimit } from 'express-rate-limit';
 import {
   login,
+  signup,
   logout,
   getMe,
   updateMe,
@@ -73,8 +74,16 @@ const switchSchoolSchema = z.object({
   schoolId: z.string().min(1, 'Target schoolId is required'),
 });
 
+const signupSchema = z.object({
+  fullName: z.string().trim().min(2, 'Full name is required').max(120),
+  email: z.string().trim().email('Valid email address is required').max(160),
+  password: z.string().min(8, 'Password must be at least 8 characters').max(100),
+  classLevel: z.union([z.literal(11), z.literal(12)]).optional().default(11),
+});
+
 router.get('/mode', getAuthMode);
 router.post('/login', authLimiter, validate(loginSchema), login);
+router.post('/signup', authLimiter, validate(signupSchema), signup);
 router.post('/refresh', authLimiter, validate(refreshSchema), refreshSession);
 router.post('/reset-password-confirm', authLimiter, validate(recoveryConfirmSchema), confirmRecoveryPassword);
 router.post('/logout', requireAuth, logout);

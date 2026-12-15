@@ -869,7 +869,8 @@ export default function ChatPage() {
       <ChatInput
         onSend={handleSend}
         onOcrPreview={
-          conversationId
+          conversationId &&
+          ((import.meta as { env?: { VITE_ENABLE_LOCAL_OCR?: string } }).env?.VITE_ENABLE_LOCAL_OCR === 'true')
             ? async (imgBase64) => {
                 const res = await conversationApi.ocrPreview(conversationId, {
                   imageBase64: imgBase64,

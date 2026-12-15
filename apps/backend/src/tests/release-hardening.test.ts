@@ -94,8 +94,8 @@ describe('Phase 1 & 18: Environment Validation, Production Demo Block & Readines
       process.env.SUPABASE_SECRET_KEY = 'sb_secret_dummy_private_test_value';
       process.env.SUPABASE_ANON_KEY = '';
       process.env.SUPABASE_SERVICE_ROLE_KEY = '';
-      process.env.GEMINI_API_KEY = '';
-      process.env.OPENAI_API_KEY = 'sk-dummy-openai-validation-check';
+      process.env.GEMINI_API_KEY = 'AIzaSyDummyGeminiProductionKey123';
+      delete process.env.OPENAI_API_KEY;
 
       const okReport = inspectEnvironment();
       expect(okReport.supabaseConfigured).toBe(true);
@@ -420,11 +420,9 @@ describe('Multi-Model Difficulty Router & Pre-Stream Fallback', () => {
         hasImage: false,
         language: 'english',
       });
-      expect(easyPlan.candidates[0].provider).toBe('openai');
-      expect(easyPlan.candidates[0].model).toBe('gpt-6-luna');
-      expect(easyPlan.candidates[0].reasoningEffort).toBe('low');
+      expect(easyPlan.candidates[0].provider).toBe('gemini');
+      expect(easyPlan.candidates[0].model).toBe('gemini-3.5-flash-lite');
       expect(easyPlan.candidates[0].tier).toBe('easy');
-      expect(easyPlan.candidates.some((c) => c.provider === 'gemini')).toBe(false);
 
       const hardTextPlan = buildRoutingPlan({
         newMessage: 'Derive Kirchhoff laws and prove Wheatstone bridge balance condition (i) loop rule (ii) junction rule',
@@ -434,9 +432,8 @@ describe('Multi-Model Difficulty Router & Pre-Stream Fallback', () => {
         hasImage: false,
         language: 'english',
       });
-      expect(hardTextPlan.candidates.some((c) => c.provider === 'custom_openai' && c.model === 'anthropic/claude-sonnet-4')).toBe(true);
-      expect(hardTextPlan.candidates.some((c) => c.provider === 'openai')).toBe(true);
-      expect(hardTextPlan.candidates.some((c) => c.provider === 'gemini')).toBe(false);
+      expect(hardTextPlan.candidates[0].provider).toBe('gemini');
+      expect(hardTextPlan.candidates[0].tier).toBe('hard');
 
       const hardImagePlan = buildRoutingPlan({
         newMessage: 'Derive the circuit impedance shown in this photo',
@@ -447,7 +444,7 @@ describe('Multi-Model Difficulty Router & Pre-Stream Fallback', () => {
         language: 'english',
       });
       expect(hardImagePlan.candidates.every((c) => c.supportsVision)).toBe(true);
-      expect(hardImagePlan.candidates.some((c) => c.provider === 'custom_openai')).toBe(false);
+      expect(hardImagePlan.candidates.every((c) => c.provider === 'gemini')).toBe(true);
     } finally {
       for (const [k, v] of Object.entries(prevEnv)) {
         if (v !== undefined) process.env[k] = v;
@@ -469,21 +466,21 @@ describe('Multi-Model Difficulty Router & Pre-Stream Fallback', () => {
       process.env.MODEL_ROUTING_ENABLED = 'true';
 
       const svc = aiService as unknown as {
-        streamOpenAIAttempt: (...args: unknown[]) => Promise<unknown>;
+        streamGeminiAttempt: (...args: unknown[]) => Promise<unknown>;
       };
 
       const tried: string[] = [];
 
-      vi.spyOn(svc, 'streamOpenAIAttempt').mockImplementation(async (...args: unknown[]) => {
+      vi.spyOn(svc, 'streamGeminiAttempt').mockImplementation(async (...args: unknown[]) => {
         const res = args[1] as { write: (s: string) => void; end: () => void };
         const candidate = args[3] as { provider: string; model: string };
         tried.push(`${candidate.provider}:${candidate.model}`);
-        if (candidate.model === 'gpt-6-luna') {
+        if (candidate.model === 'gemini-3.5-flash-lite') {
           throw new StreamAttemptError(
             '503 UNAVAILABLE',
             false,
             true,
-            'The AI service is temporarily unavailable. Please try again in a moment.',
+            'Google Gemini is temporarily busy. Please try again in a moment.',
             'provider_error'
           );
         }
@@ -533,9 +530,9 @@ describe('Multi-Model Difficulty Router & Pre-Stream Fallback', () => {
         mockRes as never
       );
 
-      expect(tried[0]).toBe('openai:gpt-6-luna');
-      expect(tried).toContain('openai:gpt-4o-mini');
-      expect(result.provider).toBe('openai');
+      expect(tried[0]).toBe('gemini:gemini-3.5-flash-lite');
+      expect(tried).toContain('gemini:gemini-2.5-flash-lite');
+      expect(result.provider).toBe('gemini');
       expect(result.finishReason).toBe('STOP');
       expect(ended).toBe(true);
       expect(chunks.join('')).not.toContain('"error":');

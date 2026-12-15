@@ -1041,27 +1041,15 @@ export default function PlatformOwnerDashboard() {
                       </div>
                       <div className="grid grid-cols-2 gap-2 text-[11px]">
                         <div className="flex items-center justify-between bg-white px-2.5 py-1.5 rounded border border-slate-200">
-                          <span>OpenAI</span>
+                          <span>Google Gemini</span>
                           <span
                             className={`font-semibold ${
-                              keyStatus.openaiConfigured ? 'text-emerald-700' : 'text-amber-700'
-                            }`}
-                          >
-                            {keyStatus.openaiConfigured ? 'Configured' : 'Not configured'}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between bg-white px-2.5 py-1.5 rounded border border-slate-200">
-                          <span>Claude / Custom</span>
-                          <span
-                            className={`font-semibold ${
-                              keyStatus.claudeOrCustomConfigured ?? keyStatus.customEndpointConfigured
+                              keyStatus.geminiConfigured && !keyStatus.geminiDisabledByPilot
                                 ? 'text-emerald-700'
-                                : 'text-slate-500'
+                                : 'text-amber-700'
                             }`}
                           >
-                            {keyStatus.claudeOrCustomConfigured ?? keyStatus.customEndpointConfigured
-                              ? 'Configured'
-                              : 'Not configured'}
+                            {keyStatus.geminiConfigured ? 'Configured' : 'Not configured'}
                           </span>
                         </div>
                         <div className="flex items-center justify-between bg-white px-2.5 py-1.5 rounded border border-slate-200">
@@ -1072,16 +1060,6 @@ export default function PlatformOwnerDashboard() {
                             }`}
                           >
                             {keyStatus.embeddingAvailable ? 'Available' : 'Unavailable'}
-                          </span>
-                        </div>
-                        <div className="flex items-center justify-between bg-white px-2.5 py-1.5 rounded border border-slate-200">
-                          <span>Local OCR (PaddleOCR)</span>
-                          <span
-                            className={`font-semibold ${
-                              keyStatus.localOcrAvailable ? 'text-emerald-700' : 'text-amber-700'
-                            }`}
-                          >
-                            {keyStatus.localOcrAvailable ? 'Available' : 'Unavailable'}
                           </span>
                         </div>
                       </div>
@@ -1223,13 +1201,13 @@ export default function PlatformOwnerDashboard() {
                   </div>
 
                   <label className="block space-y-1">
-                    <span className="font-medium text-slate-700">Legacy Gemini Integration Status</span>
+                    <span className="font-medium text-slate-700">Active AI Provider Status</span>
                     <input
                       disabled
                       value={
-                        (aiDraft.pilotGeminiDisabled ?? true)
-                          ? 'Google Gemini (Disabled by Pilot Policy)'
-                          : 'Google Gemini (Approved Server Integration)'
+                        aiDraft.pilotGeminiDisabled
+                          ? 'Google Gemini (Paused by Config)'
+                          : 'Google Gemini (@google/genai)'
                       }
                       className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-lg text-slate-600"
                     />

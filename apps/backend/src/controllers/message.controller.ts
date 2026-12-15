@@ -292,13 +292,28 @@ async function executeSseDoubtTurn(
     writeSseEvent(res, { status: 'searching_curriculum' });
     const ragStart = Date.now();
     const effectiveRagQuery = [params.content.trim(), imageQueryText].filter(Boolean).join('\n').trim();
-    const rag = await ragService.retrieveRelevantContext({
-      schoolId: params.schoolId,
-      classLevel: params.classLevel,
-      subjectName: params.subjectName,
-      chapterName: params.chapterName,
-      query: effectiveRagQuery || (params.effectiveParsedImage ? '' : params.chapterName || params.subjectName),
-    });
+    let rag: Awaited<ReturnType<typeof ragService.retrieveRelevantContext>>;
+    try {
+      rag = await ragService.retrieveRelevantContext({
+        schoolId: params.schoolId,
+        classLevel: params.classLevel,
+        subjectName: params.subjectName,
+        chapterName: params.chapterName,
+        query: effectiveRagQuery || (params.effectiveParsedImage ? '' : params.chapterName || params.subjectName),
+      });
+    } catch (ragErr) {
+      console.warn(
+        '[RAG fallback to general_ai]',
+        ragErr instanceof Error ? ragErr.message : 'RAG retrieval unavailable'
+      );
+      rag = {
+        groundingStatus: 'general_ai',
+        citations: [],
+        ragContext: '',
+        strictGroundedMode: false,
+        syllabusNote: 'Curriculum index unavailable — answering using general Gemini AI knowledge (not textbook-checked).',
+      };
+    }
     const ragMs = Date.now() - ragStart;
 
     if (clientDisconnected || res.writableEnded) {
@@ -331,16 +346,21 @@ async function executeSseDoubtTurn(
       effectiveRagQuery ||
       params.content.trim() ||
       (params.effectiveParsedImage ? '' : params.chapterName || params.subjectName);
-    const visualBundle = await ragService.retrieveRelevantVisuals({
-      schoolId: params.schoolId,
-      classLevel: params.classLevel,
-      subjectName: params.subjectName,
-      chapterName: params.chapterName,
-      query: visualQuery,
-      citations: rag.citations,
-      groundingStatus: rag.groundingStatus,
-      strictGroundedMode: rag.strictGroundedMode,
-    });
+    let visualBundle: Awaited<ReturnType<typeof ragService.retrieveRelevantVisuals>>;
+    try {
+      visualBundle = await ragService.retrieveRelevantVisuals({
+        schoolId: params.schoolId,
+        classLevel: params.classLevel,
+        subjectName: params.subjectName,
+        chapterName: params.chapterName,
+        query: visualQuery,
+        citations: rag.citations,
+        groundingStatus: rag.groundingStatus,
+        strictGroundedMode: rag.strictGroundedMode,
+      });
+    } catch {
+      visualBundle = { visuals: [], aiReferenceImages: [] };
+    }
     const validVisualIds = new Set(visualBundle.visuals.map((v) => v.id));
 
     await aiService.streamResponse(

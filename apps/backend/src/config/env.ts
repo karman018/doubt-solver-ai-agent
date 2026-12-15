@@ -59,20 +59,10 @@ export function inspectEnvironment(): EnvironmentReport {
   );
   const supabaseKeyFormat = detectSupabaseKeyFormat(sb.publishableKeyType, sb.secretKeyType);
 
-  const geminiConfigured = false; // Gemini runtime support permanently removed
-  const openaiConfigured = isRealValue(process.env.OPENAI_API_KEY);
-  const customConfigured =
-    isRealValue(process.env.CUSTOM_LLM_API_KEY) &&
-    isRealValue(process.env.CUSTOM_LLM_BASE_URL);
-  const configuredProviders = [
-    ...(openaiConfigured ? ['openai'] : []),
-    ...(customConfigured ? ['custom_openai'] : []),
-    ...(geminiConfigured ? ['gemini'] : []),
-  ];
-  const aiProvider = configuredProviders.length > 1
-    ? `multi(${configuredProviders.join('+')})`
-    : configuredProviders[0] || 'demo';
-  const aiConfigured = configuredProviders.length > 0;
+  const geminiConfigured = isRealValue(process.env.GEMINI_API_KEY);
+  const configuredProviders = geminiConfigured ? ['gemini'] : [];
+  const aiProvider = geminiConfigured ? 'gemini' : 'demo';
+  const aiConfigured = geminiConfigured;
 
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -99,7 +89,7 @@ export function inspectEnvironment(): EnvironmentReport {
     }
     if (!aiConfigured) {
       errors.push(
-        'Production startup blocked: OPENAI_API_KEY or CUSTOM_LLM_API_KEY must be configured (Gemini runtime is removed).'
+        'Production startup blocked: GEMINI_API_KEY must be configured on the backend.'
       );
     }
     if (!isRealValue(process.env.FRONTEND_URL) || process.env.FRONTEND_URL?.includes('localhost')) {

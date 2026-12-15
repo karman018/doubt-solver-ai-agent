@@ -16,7 +16,7 @@ export interface ModelCandidate {
   model: string;
   tier: QuestionDifficulty;
   supportsVision: boolean;
-  reasoningEffort?: 'none' | 'low' | 'medium' | 'high';
+  thinkingLevel?: 'minimal' | 'low' | 'medium' | 'high';
   maxOutputTokensOverride?: number;
   escalationFrom?: QuestionDifficulty;
 }
@@ -56,31 +56,26 @@ const CONFUSION_FOLLOWUP_RE =
 const NUMERICAL_OR_FORMULA_RE =
   /(\d+\s*(m\/s|m\/s2|kg|newton|joule|watt|volt|ohm|amp|hz|mol|atm|kpa|cm|mm|nm|°c|kelvin|rad|%))|(\$\$|\\frac|\\int|\\sum|\^2|\bcalculate\b|\bfind\s+the\s+(value|magnitude|force|velocity|acceleration|current|voltage|ph|molarity|probability|area|volume|derivative)\b)/i;
 
+const PLACEHOLDER_KEYS = new Set(['', 'PASTE_NEW_KEY_HERE', 'your-gemini-api-key', 'your-api-key']);
+
 export function isConfiguredApiKey(val: string | undefined): boolean {
   if (!val) return false;
   const trimmed = val.trim();
-  return (
-    trimmed.length > 0 &&
-    trimmed !== 'PASTE_NEW_KEY_HERE' &&
-    !trimmed.startsWith('your-')
-  );
+  if (!trimmed || PLACEHOLDER_KEYS.has(trimmed)) return false;
+  if (trimmed.startsWith('your-') || trimmed.includes('example.')) return false;
+  return true;
 }
 
-/**
- * Deterministic <1ms heuristic difficulty classifier (zero extra LLM calls or cost).
- */
 export function classifyQuestionDifficulty(input: ClassifyInput): DifficultyAssessment {
   const msg = (input.newMessage || '').trim();
   let score = 0;
   const reasons: string[] = [];
 
-  // Follow-up confusion escalates immediately so a student who got stuck receives deeper reasoning
   if (CONFUSION_FOLLOWUP_RE.test(msg)) {
     score += 3;
     reasons.push('confusion_followup');
   }
 
-  // Hard derivation / calculus / mechanism / exam terminology
   let hardKeywordHits = 0;
   for (const re of HARD_KEYWORD_PATTERNS) {
     if (re.test(msg)) hardKeywordHits += 1;
@@ -93,27 +88,23 @@ export function classifyQuestionDifficulty(input: ClassifyInput): DifficultyAsse
     reasons.push('hard_topic_keyword');
   }
 
-  // Multi-part questions: "(i) ... (ii)", "(a) ... (b)", or multiple question marks
   const questionMarks = (msg.match(/\?/g) || []).length;
   if (/\([a-d1-3i]+\)/i.test(msg) || questionMarks >= 2) {
     score += 2;
     reasons.push('multi_part_question');
   }
 
-  // Quantitative physics/chemistry/maths calculation signals
   const numericMatches = msg.match(/\d+(\.\d+)?/g) || [];
   if (NUMERICAL_OR_FORMULA_RE.test(msg) || numericMatches.length >= 3) {
     score += 1;
     reasons.push('numerical_or_formula');
   }
 
-  // Uploaded question photo / diagram needs multimodal precision
   if (input.hasImage) {
     score += 2;
     reasons.push('image_multimodal');
   }
 
-  // Pedagogical depth signals
   if (input.explanationMode === 'steps' || input.explanationMode === 'exam') {
     score += 1;
     reasons.push(`mode_${input.explanationMode}`);
@@ -132,7 +123,6 @@ export function classifyQuestionDifficulty(input: ClassifyInput): DifficultyAsse
     reasons.push('gujarati_quality_boost');
   }
 
-  // Class 12 Mathematics / Physics with detailed/steps or long prompt nudges slightly harder
   if (
     input.classLevel === 12 &&
     (input.subjectName === 'Mathematics' || input.subjectName === 'Physics') &&
@@ -156,12 +146,11 @@ export interface AvailableProviders {
 }
 
 export function getAvailableProviders(): AvailableProviders {
-  const gemini = isConfiguredApiKey(process.env.GEMINI_API_KEY);
-  const openai = isConfiguredApiKey(process.env.OPENAI_API_KEY);
-  const customOpenAI =
-    isConfiguredApiKey(process.env.CUSTOM_LLM_API_KEY) &&
-    isConfiguredApiKey(process.env.CUSTOM_LLM_BASE_URL);
-  return { gemini, openai, customOpenAI };
+  return {
+    gemini: isConfiguredApiKey(process.env.GEMINI_API_KEY),
+    openai: false,
+    customOpenAI: false,
+  };
 }
 
 function dedupeCandidates(list: ModelCandidate[]): ModelCandidate[] {
@@ -179,19 +168,13 @@ function dedupeCandidates(list: ModelCandidate[]): ModelCandidate[] {
 const REASONING_COMPARISON_RE =
   /\b(compare|contrast|distinguish\s+between|differentiate|why\s+does|exception|order\s+of\s+stability|reaction\s+mechanism)\b/i;
 
-/**
- * Escalates borderline/ambiguous EASY questions to MEDIUM before calling a cheap model
- * so conceptual comparisons or subtle STEM nuances never receive a shallow answer.
- */
 function shouldPreEscalateEasyToMedium(
   input: ClassifyInput,
   assessment: DifficultyAssessment
 ): string | undefined {
   if (assessment.difficulty !== 'easy') return undefined;
   const msg = (input.newMessage || '').trim();
-  if (REASONING_COMPARISON_RE.test(msg)) {
-    return 'conceptual_comparison_escalation';
-  }
+  if (REASONING_COMPARISON_RE.test(msg)) return 'conceptual_comparison_escalation';
   if (input.explanationMode === 'detailed' && msg.length >= 65) {
     return 'detailed_mode_length_escalation';
   }
@@ -202,12 +185,8 @@ function shouldPreEscalateEasyToMedium(
 }
 
 /**
- * Selects primary + ordered fallback model candidates based on:
- * - Question difficulty tier (easy -> OpenAI GPT-6 Luna low effort, medium -> GPT, hard -> Claude/Hard)
- * - Low-confidence / ambiguity escalation guard
- * - Available configured API keys & policy allowlist (never silently routes easy answers back to Gemini)
- * - Image requirement (skips non-vision custom endpoints when hasImage is true)
- * - Explicit MODEL_ROUTING_ENABLED=false override
+ * Selects single-provider Google Gemini primary + optional bounded fallback model
+ * using GEMINI_MODEL (default: gemini-3.5-flash-lite) for low-cost academic execution.
  */
 export function buildRoutingPlan(
   input: ClassifyInput,
@@ -225,208 +204,77 @@ export function buildRoutingPlan(
 ): RoutingPlan {
   const assessment = classifyQuestionDifficulty(input);
   const providers = getAvailableProviders();
-  const routingEnabled = (process.env.MODEL_ROUTING_ENABLED || 'true').toLowerCase() !== 'false';
-  const preferredPrimary = (process.env.AI_PROVIDER || 'auto').toLowerCase();
-  const blockGeminiFallback = true; // Gemini runtime completely removed
 
-  const ownerFallback = null;
-
-  const easyOpenAIModel =
-    overrideConfig?.easyModel || process.env.OPENAI_MODEL_EASY || 'gpt-6-luna';
-  const easyReasoningEffort =
-    overrideConfig?.easyReasoningEffort ||
-    (process.env.OPENAI_EASY_REASONING_EFFORT as 'none' | 'low' | 'medium' | undefined) ||
-    'low';
-  const easyMaxOutputTokens =
-    overrideConfig?.easyMaxOutputTokens ??
-    (Number(process.env.OPENAI_EASY_MAX_OUTPUT_TOKENS) || 1024);
-
-  const openaiMedium = process.env.OPENAI_MODEL_MEDIUM || process.env.OPENAI_MODEL || 'gpt-4o-mini';
-  const openaiHard = process.env.OPENAI_MODEL_HARD || 'gpt-4o';
-
-  const customBaseUrl = (process.env.CUSTOM_LLM_BASE_URL || '').toLowerCase();
-  const inferredClaudeHardModel = customBaseUrl.includes('anthropic.com')
-    ? 'claude-sonnet-4-20250514'
-    : customBaseUrl.includes('openrouter.ai')
-      ? 'anthropic/claude-sonnet-4'
-      : '';
-  const customEasy = process.env.CUSTOM_LLM_MODEL_EASY || process.env.CUSTOM_LLM_MODEL || '';
-  const customMedium = process.env.CUSTOM_LLM_MODEL_MEDIUM || process.env.CUSTOM_LLM_MODEL || '';
-  const customHard =
-    process.env.CUSTOM_LLM_MODEL_HARD ||
-    process.env.CUSTOM_LLM_MODEL ||
-    inferredClaudeHardModel;
-  const customSupportsVision = (process.env.CUSTOM_LLM_SUPPORTS_VISION || 'false').toLowerCase() === 'true';
-
-  const candidates: ModelCandidate[] = [];
-
-  const allowGeminiOnChat = false;
-
-  if (!routingEnabled) {
-    if (preferredPrimary === 'openai' && providers.openai) {
-      candidates.push({
-        provider: 'openai',
-        model: assessment.difficulty === 'easy' ? easyOpenAIModel : openaiMedium,
-        tier: assessment.difficulty,
-        supportsVision: true,
-        ...(assessment.difficulty === 'easy'
-          ? { reasoningEffort: easyReasoningEffort, maxOutputTokensOverride: easyMaxOutputTokens }
-          : {}),
-      });
-    } else if (preferredPrimary === 'custom_openai' && providers.customOpenAI && customMedium) {
-      candidates.push({ provider: 'custom_openai', model: customMedium, tier: assessment.difficulty, supportsVision: customSupportsVision });
-    } else if (assessment.difficulty === 'easy' && providers.openai) {
-      candidates.push({
-        provider: 'openai',
-        model: easyOpenAIModel,
-        tier: 'easy',
-        supportsVision: true,
-        reasoningEffort: easyReasoningEffort,
-        maxOutputTokensOverride: easyMaxOutputTokens,
-      });
-    } else if (providers.openai) {
-      candidates.push({ provider: 'openai', model: openaiMedium, tier: assessment.difficulty, supportsVision: true });
-    } else if (providers.customOpenAI && (customMedium || customEasy || customHard)) {
-      candidates.push({
-        provider: 'custom_openai',
-        model: customMedium || customEasy || customHard,
-        tier: assessment.difficulty,
-        supportsVision: customSupportsVision,
-      });
-    }
+  if (!providers.gemini || !isProviderPermittedByPolicy('gemini', overrideConfig)) {
     return {
       assessment,
-      candidates: dedupeCandidates(candidates).filter(
-        (c) =>
-          c.provider !== 'gemini' &&
-          isProviderPermittedByPolicy(c.provider) &&
-          !isProviderCircuitOpen(c.provider)
-      ),
+      candidates: [],
       routingEnabled: false,
     };
   }
 
-  // Check low-confidence / borderline escalation BEFORE selecting easy model
   const preEscalationReason = shouldPreEscalateEasyToMedium(input, assessment);
-  const effectiveDifficulty: QuestionDifficulty = preEscalationReason ? 'medium' : assessment.difficulty;
+  const effectiveDifficulty: QuestionDifficulty = preEscalationReason
+    ? 'medium'
+    : assessment.difficulty;
 
-  // Route by effective difficulty across configured providers
-  if (effectiveDifficulty === 'easy') {
-    // EASY tier: Gemini replaced with OpenAI GPT-6 Luna (low reasoning effort + controlled outputs),
-    // escalating upward to OpenAI Medium / Hard on retry without silent Gemini chat fallback.
-    if (providers.openai) {
-      candidates.push({
-        provider: 'openai',
-        model: easyOpenAIModel,
-        tier: 'easy',
-        supportsVision: true,
-        reasoningEffort: easyReasoningEffort,
-        maxOutputTokensOverride: easyMaxOutputTokens,
-      });
-      candidates.push({
-        provider: 'openai',
-        model: openaiMedium,
-        tier: 'medium',
-        supportsVision: true,
-        escalationFrom: 'easy',
-      });
-    }
-    if (providers.customOpenAI && (customEasy || customMedium || customHard)) {
-      const targetCustom = customEasy || customMedium || customHard;
-      candidates.push({
-        provider: 'custom_openai',
-        model: targetCustom,
-        tier: customEasy ? 'easy' : 'medium',
-        supportsVision: customSupportsVision,
-        escalationFrom: 'easy',
-      });
-    }
-    if (providers.openai && openaiHard !== openaiMedium) {
-      candidates.push({
-        provider: 'openai',
-        model: openaiHard,
-        tier: 'hard',
-        supportsVision: true,
-        escalationFrom: 'easy',
-      });
-    }
-  } else if (effectiveDifficulty === 'medium') {
-    if (providers.openai) {
-      candidates.push({ provider: 'openai', model: openaiMedium, tier: 'medium', supportsVision: true });
-    }
-    if (providers.customOpenAI && customMedium) {
-      candidates.push({ provider: 'custom_openai', model: customMedium, tier: 'medium', supportsVision: customSupportsVision });
-    }
-    if (providers.customOpenAI && customHard) {
-      candidates.push({ provider: 'custom_openai', model: customHard, tier: 'hard', supportsVision: customSupportsVision, escalationFrom: 'medium' });
-    }
-    if (providers.openai && openaiHard !== openaiMedium) {
-      candidates.push({ provider: 'openai', model: openaiHard, tier: 'hard', supportsVision: true, escalationFrom: 'medium' });
-    }
-  } else {
-    // Hard doubts: preserve Claude (via custom_openai) & OpenAI hard tier selection first
-    if (providers.customOpenAI && customHard && (!input.hasImage || customSupportsVision)) {
-      candidates.push({ provider: 'custom_openai', model: customHard, tier: 'hard', supportsVision: customSupportsVision });
-    }
-    if (providers.openai) {
-      candidates.push({ provider: 'openai', model: openaiHard, tier: 'hard', supportsVision: true });
-    }
-    if (providers.openai && openaiMedium !== openaiHard) {
-      candidates.push({ provider: 'openai', model: openaiMedium, tier: 'medium', supportsVision: true });
-    }
+  const defaultModel =
+    process.env.GEMINI_MODEL?.trim() ||
+    overrideConfig?.activeModel ||
+    'gemini-3.5-flash-lite';
+  const tierModel =
+    effectiveDifficulty === 'easy'
+      ? process.env.GEMINI_MODEL_EASY?.trim() || defaultModel
+      : effectiveDifficulty === 'medium'
+        ? process.env.GEMINI_MODEL_MEDIUM?.trim() || defaultModel
+        : process.env.GEMINI_MODEL_HARD?.trim() || defaultModel;
+
+  const fallbackEnabled = overrideConfig?.fallbackEnabled !== false;
+  const fallbackModel =
+    overrideConfig?.fallbackModel ??
+    (process.env.GEMINI_FALLBACK_MODEL?.trim() || 'gemini-2.5-flash-lite');
+
+  const rawEnvThinking = (process.env.GEMINI_THINKING_LEVEL || 'low').trim().toLowerCase();
+  const thinkingLevel: 'minimal' | 'low' | 'medium' | 'high' =
+    rawEnvThinking === 'minimal' ||
+    rawEnvThinking === 'low' ||
+    rawEnvThinking === 'medium' ||
+    rawEnvThinking === 'high'
+      ? rawEnvThinking
+      : 'low';
+
+  const candidates: ModelCandidate[] = [
+    {
+      provider: 'gemini',
+      model: tierModel,
+      tier: effectiveDifficulty,
+      supportsVision: true,
+      thinkingLevel: effectiveDifficulty === 'easy' ? 'minimal' : thinkingLevel,
+      maxOutputTokensOverride: effectiveDifficulty === 'easy' ? 1280 : 2048,
+      ...(preEscalationReason ? { escalationFrom: 'easy' as const } : {}),
+    },
+  ];
+
+  if (fallbackEnabled && fallbackModel && fallbackModel !== tierModel) {
+    candidates.push({
+      provider: 'gemini',
+      model: fallbackModel,
+      tier: effectiveDifficulty,
+      supportsVision: true,
+      thinkingLevel: 'low',
+      maxOutputTokensOverride: 2048,
+      escalationFrom: effectiveDifficulty,
+    });
   }
 
-  // Respect explicit AI_PROVIDER='openai' when only OpenAI should lead (except keep non-Gemini fallback intact)
-  if (preferredPrimary === 'openai' && providers.openai && candidates[0]?.provider !== 'openai') {
-    const firstOpenAI = candidates.findIndex((c) => c.provider === 'openai');
-    if (firstOpenAI > 0) {
-      const [picked] = candidates.splice(firstOpenAI, 1);
-      candidates.unshift(picked);
-    }
-  }
-
-  if (ownerFallback && allowGeminiOnChat) {
-    // Gemini fallback permanently disabled in Gemini-free pilot runtime
-  }
-
-  const visionFiltered = input.hasImage
-    ? candidates.filter((c) => c.supportsVision)
-    : candidates;
-
-  const baseCandidates = dedupeCandidates(visionFiltered.length > 0 ? visionFiltered : candidates);
-  let policyFiltered = baseCandidates.filter(
-    (c) =>
-      c.provider !== 'gemini' &&
-      isProviderPermittedByPolicy(c.provider) &&
-      !isProviderCircuitOpen(c.provider)
+  const filtered = dedupeCandidates(candidates).filter(
+    (c) => isProviderPermittedByPolicy(c.provider, overrideConfig) && !isProviderCircuitOpen('gemini')
   );
-
-  let effectiveEscalation = preEscalationReason;
-  if (overrideConfig?.disableHardEscalation) {
-    const budgetCapped = policyFiltered.filter((c) => c.tier !== 'hard');
-    if (budgetCapped.length > 0) {
-      policyFiltered = budgetCapped;
-      if (effectiveDifficulty === 'hard') {
-        effectiveEscalation = 'hard_tier_disabled_by_owner';
-      }
-    } else if (providers.openai && isProviderPermittedByPolicy('openai', { pilotGeminiDisabled: overrideConfig?.pilotGeminiDisabled })) {
-      policyFiltered = [
-        {
-          provider: 'openai',
-          model: openaiMedium,
-          tier: 'medium',
-          supportsVision: true,
-          escalationFrom: 'hard',
-        },
-      ];
-      effectiveEscalation = 'hard_tier_disabled_by_owner';
-    }
-  }
 
   return {
     assessment,
-    candidates: policyFiltered,
-    routingEnabled: true,
-    escalationReason: effectiveEscalation,
+    candidates: filtered,
+    routingEnabled: false,
+    ...(preEscalationReason ? { escalationReason: preEscalationReason } : {}),
   };
 }

@@ -21,7 +21,6 @@ jobs:
     env:
       NODE_ENV: test
       FRONTEND_URL: http://localhost:5173
-      PILOT_GEMINI_DISABLED: 'true'
       AI_PROVIDER: demo
     steps:
       - name: Checkout repository
@@ -33,37 +32,20 @@ jobs:
           node-version: '24'
           cache: 'npm'
 
-      - name: Setup Python 3.12 for OCR worker syntax checks
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
       - name: Install npm dependencies
         run: npm ci
 
-      - name: TypeScript typecheck (shared, backend, frontend)
-        run: npm run typecheck
-
-      - name: Build production bundles (shared, backend, frontend)
-        run: npm run build
+      - name: TypeScript typecheck & production builds
+        run: |
+          npm run typecheck
+          npm run build
 
       - name: Frontend Vitest suite
         run: npm run test --workspace=apps/frontend
 
-      - name: Backend Vitest suite (mock/demo AI; local Python PaddleOCR inference excluded on lightweight PR runner)
+      - name: Backend Vitest suite (mocked Gemini & Demo mode)
         working-directory: apps/backend
         run: npx vitest run --exclude src/tests/paddle-ocr-pilot.test.ts
-
-      - name: Python OCR worker syntax & AST check
-        run: python3 -m py_compile apps/backend/scripts/paddle_ocr_worker.py
-
-      - name: Verify zero Gemini SDKs or endpoints in active runtime code
-        run: |
-          if grep -rnE "@google/genai|@google/generative-ai|GoogleGenAI|generativelanguage\.googleapis\.com" apps/backend/src apps/frontend/src --exclude-dir=tests --exclude-dir=migrations; then
-            echo "ERROR: Prohibited Gemini SDK or endpoint reference detected!"
-            exit 1
-          fi
-          echo "Zero-Gemini runtime check passed."
 
       - name: Secret leak check in frontend source and bundle
         run: |

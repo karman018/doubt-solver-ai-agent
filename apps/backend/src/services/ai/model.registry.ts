@@ -1,11 +1,11 @@
 /**
- * Centralized Non-Gemini AI Model Registry & Provider Circuit Breakers
+ * Centralized Google Gemini AI Model Registry & Circuit Breaker
  *
- * Single source of truth for verified non-Gemini model identifiers, capabilities,
- * pricing metadata, and transient-failure circuit breaker state.
+ * Single source of truth for verified official Google Gemini models
+ * used across text doubts, multimodal image doubts, and NCERT RAG embeddings.
  */
 
-export type RegistryProviderKind = 'openai' | 'custom_openai';
+export type RegistryProviderKind = 'gemini';
 export type RegistryTier = 'easy' | 'medium' | 'hard' | 'embedding';
 
 export interface RegisteredModelSpec {
@@ -18,124 +18,70 @@ export interface RegisteredModelSpec {
   outputUsdPer1M: number;
   contextWindowTokens: number;
   supportsVision: boolean;
-  supportsReasoningEffort: boolean;
+  supportsThinkingLevel: boolean;
   supportsStreaming: boolean;
   dimensions?: number;
 }
 
 export const CENTRALIZED_MODEL_REGISTRY: Record<string, RegisteredModelSpec> = {
-  'gpt-6-luna': {
-    id: 'gpt-6-luna',
-    provider: 'openai',
+  'gemini-3.5-flash-lite': {
+    id: 'gemini-3.5-flash-lite',
+    provider: 'gemini',
     tier: 'easy',
-    label: 'OpenAI GPT-6 Luna (Easy Default)',
+    label: 'Google Gemini 3.5 Flash-Lite (Default Fast Multimodal)',
     inputUsdPer1M: 0.10,
-    cachedInputUsdPer1M: 0.01,
-    outputUsdPer1M: 0.50,
-    contextWindowTokens: 1_050_000,
+    outputUsdPer1M: 0.40,
+    contextWindowTokens: 1_048_576,
     supportsVision: true,
-    supportsReasoningEffort: true,
+    supportsThinkingLevel: true,
     supportsStreaming: true,
   },
-  'gpt-4o-mini': {
-    id: 'gpt-4o-mini',
-    provider: 'openai',
-    tier: 'medium',
-    label: 'OpenAI GPT-4o Mini (Medium Economical)',
-    inputUsdPer1M: 0.15,
-    cachedInputUsdPer1M: 0.075,
-    outputUsdPer1M: 0.60,
-    contextWindowTokens: 128_000,
-    supportsVision: true,
-    supportsReasoningEffort: false,
-    supportsStreaming: true,
-  },
-  'gpt-5.4-nano': {
-    id: 'gpt-5.4-nano',
-    provider: 'openai',
+  'gemini-2.5-flash-lite': {
+    id: 'gemini-2.5-flash-lite',
+    provider: 'gemini',
     tier: 'easy',
-    label: 'OpenAI GPT-5.4 Nano',
-    inputUsdPer1M: 0.20,
-    outputUsdPer1M: 1.25,
-    contextWindowTokens: 400_000,
-    supportsVision: true,
-    supportsReasoningEffort: true,
-    supportsStreaming: true,
-  },
-  'gpt-6.1-terra': {
-    id: 'gpt-6.1-terra',
-    provider: 'openai',
-    tier: 'medium',
-    label: 'OpenAI GPT-6.1 Terra (Medium High-Reasoning)',
-    inputUsdPer1M: 1.00,
-    cachedInputUsdPer1M: 0.10,
-    outputUsdPer1M: 5.00,
-    contextWindowTokens: 922_000,
-    supportsVision: true,
-    supportsReasoningEffort: true,
-    supportsStreaming: true,
-  },
-  'gpt-4o': {
-    id: 'gpt-4o',
-    provider: 'openai',
-    tier: 'hard',
-    label: 'OpenAI GPT-4o (Hard Fallback)',
-    inputUsdPer1M: 2.50,
-    cachedInputUsdPer1M: 1.25,
-    outputUsdPer1M: 10.00,
-    contextWindowTokens: 128_000,
-    supportsVision: true,
-    supportsReasoningEffort: false,
-    supportsStreaming: true,
-  },
-  'claude-haiku-5.5': {
-    id: 'claude-haiku-5.5',
-    provider: 'custom_openai',
-    tier: 'medium',
-    label: 'Anthropic Claude Haiku 5.5 (<=100K rate)',
+    label: 'Google Gemini 2.5 Flash-Lite (Low Cost Fallback)',
     inputUsdPer1M: 0.10,
-    cachedInputUsdPer1M: 0.01,
-    outputUsdPer1M: 0.50,
-    contextWindowTokens: 1_000_000,
+    outputUsdPer1M: 0.40,
+    contextWindowTokens: 1_048_576,
     supportsVision: true,
-    supportsReasoningEffort: false,
+    supportsThinkingLevel: false,
     supportsStreaming: true,
   },
-  'claude-sonnet-5.5': {
-    id: 'claude-sonnet-5.5',
-    provider: 'custom_openai',
+  'gemini-2.0-flash': {
+    id: 'gemini-2.0-flash',
+    provider: 'gemini',
+    tier: 'medium',
+    label: 'Google Gemini 2.0 Flash',
+    inputUsdPer1M: 0.10,
+    outputUsdPer1M: 0.40,
+    contextWindowTokens: 1_048_576,
+    supportsVision: true,
+    supportsThinkingLevel: false,
+    supportsStreaming: true,
+  },
+  'gemini-2.5-pro': {
+    id: 'gemini-2.5-pro',
+    provider: 'gemini',
     tier: 'hard',
-    label: 'Anthropic Claude Sonnet 5.5 (Hard Tier Optional)',
-    inputUsdPer1M: 2.00,
-    cachedInputUsdPer1M: 0.10,
+    label: 'Google Gemini 2.5 Pro (Optional Deep Reasoning)',
+    inputUsdPer1M: 1.25,
     outputUsdPer1M: 10.00,
-    contextWindowTokens: 1_000_000,
+    contextWindowTokens: 1_048_576,
     supportsVision: true,
-    supportsReasoningEffort: false,
+    supportsThinkingLevel: false,
     supportsStreaming: true,
   },
-  'claude-sonnet-4': {
-    id: 'claude-sonnet-4',
-    provider: 'custom_openai',
-    tier: 'hard',
-    label: 'Anthropic Claude Sonnet 4',
-    inputUsdPer1M: 3.00,
-    outputUsdPer1M: 15.00,
-    contextWindowTokens: 200_000,
-    supportsVision: true,
-    supportsReasoningEffort: false,
-    supportsStreaming: true,
-  },
-  'text-embedding-3-small': {
-    id: 'text-embedding-3-small',
-    provider: 'openai',
+  'gemini-embedding-001': {
+    id: 'gemini-embedding-001',
+    provider: 'gemini',
     tier: 'embedding',
-    label: 'OpenAI text-embedding-3-small (768-dim compatible)',
-    inputUsdPer1M: 0.02,
+    label: 'Google Gemini Embedding 001 (768-dim Normalized)',
+    inputUsdPer1M: 0.15,
     outputUsdPer1M: 0,
-    contextWindowTokens: 8_191,
+    contextWindowTokens: 2_048,
     supportsVision: false,
-    supportsReasoningEffort: false,
+    supportsThinkingLevel: false,
     supportsStreaming: false,
     dimensions: 768,
   },
@@ -167,7 +113,6 @@ export function isProviderCircuitOpen(provider: RegistryProviderKind): boolean {
   const st = providerCircuits.get(provider);
   if (!st || st.openedAtMs === null) return false;
   if (Date.now() - st.openedAtMs >= CIRCUIT_OPEN_COOLDOWN_MS) {
-    // Cooldown expired: transition to half-open (allow one probe)
     st.openedAtMs = null;
     st.consecutiveFailures = 0;
     return false;
@@ -192,13 +137,9 @@ export function getProviderCircuitSnapshot(): Record<
   { open: boolean; consecutiveFailures: number }
 > {
   return {
-    openai: {
-      open: isProviderCircuitOpen('openai'),
-      consecutiveFailures: providerCircuits.get('openai')?.consecutiveFailures || 0,
-    },
-    custom_openai: {
-      open: isProviderCircuitOpen('custom_openai'),
-      consecutiveFailures: providerCircuits.get('custom_openai')?.consecutiveFailures || 0,
+    gemini: {
+      open: isProviderCircuitOpen('gemini'),
+      consecutiveFailures: providerCircuits.get('gemini')?.consecutiveFailures || 0,
     },
   };
 }

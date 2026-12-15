@@ -240,7 +240,7 @@ async function main(): Promise<void> {
       }
       if (!isDenseNeuralEmbeddingProvider(targetMeta.provider)) {
         reasons.push(
-          `no non-Gemini dense embedding API key/provider configured (current=${targetMeta.vectorSpaceKey})`
+          `no dense embedding API key configured (current=${targetMeta.vectorSpaceKey}; set GEMINI_API_KEY)`
         );
       }
       console.log(`STATUS: BLOCKED for live re-indexing (${reasons.join('; ')}).`);
@@ -264,7 +264,7 @@ async function main(): Promise<void> {
 
   if (!isDenseNeuralEmbeddingProvider(targetMeta.provider)) {
     console.error(
-      `BLOCKED: Target embedding provider "${targetMeta.provider}" is not a live dense neural provider (set OPENAI_API_KEY and EMBEDDING_PROVIDER=openai or custom_openai).`
+      `BLOCKED: Target embedding provider "${targetMeta.provider}" is not a live dense neural provider (set GEMINI_API_KEY in apps/backend/.env).`
     );
     process.exitCode = 1;
     return;

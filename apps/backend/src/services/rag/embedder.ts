@@ -1,13 +1,11 @@
+import { GoogleGenAI } from '@google/genai';
 import { isConfiguredApiKey } from '../ai/model.router';
-import {
-  createOpenAICompatibleClient,
-  isProviderPermittedByPolicy,
-} from '../ai/provider.adapter';
+import { isProviderPermittedByPolicy } from '../ai/provider.adapter';
 
 export const EMBEDDING_DIM = 768;
 export const LEGACY_GEMINI_EMBEDDING_SPACE_KEY = 'gemini:gemini-embedding-001:768';
 
-export type EmbeddingProvider = 'openai' | 'custom_openai' | 'local';
+export type EmbeddingProvider = 'gemini' | 'local';
 
 export interface EmbeddingMetadata {
   provider: EmbeddingProvider;
@@ -18,30 +16,19 @@ export interface EmbeddingMetadata {
 }
 
 export function isDenseNeuralEmbeddingProvider(provider: string): boolean {
-  return provider === 'openai' || provider === 'custom_openai';
+  return provider === 'gemini';
 }
 
 export function getConfiguredEmbeddingProvider(): EmbeddingProvider {
   const explicit = (process.env.EMBEDDING_PROVIDER || '').toLowerCase();
   if (explicit === 'local') return 'local';
 
-  const hasOpenAI =
-    isConfiguredApiKey(process.env.OPENAI_API_KEY) && isProviderPermittedByPolicy('openai');
-  const hasCustom =
-    isConfiguredApiKey(process.env.CUSTOM_LLM_API_KEY) &&
-    isConfiguredApiKey(process.env.CUSTOM_LLM_BASE_URL) &&
-    isConfiguredApiKey(process.env.CUSTOM_EMBEDDING_MODEL) &&
-    isProviderPermittedByPolicy('custom_openai');
+  const hasGemini =
+    isConfiguredApiKey(process.env.GEMINI_API_KEY) && isProviderPermittedByPolicy('gemini');
 
-  if (explicit === 'openai' && hasOpenAI) return 'openai';
-  if (explicit === 'custom_openai' && hasCustom) return 'custom_openai';
-
-  if (process.env.NODE_ENV !== 'test') {
-    const preferredAi = (process.env.AI_PROVIDER || '').toLowerCase();
-    if (preferredAi === 'openai' && hasOpenAI) return 'openai';
-    if (preferredAi === 'custom_openai' && hasCustom) return 'custom_openai';
-    if (hasOpenAI) return 'openai';
-    if (hasCustom) return 'custom_openai';
+  if (explicit === 'gemini' && hasGemini) return 'gemini';
+  if (process.env.NODE_ENV !== 'test' && hasGemini) {
+    return 'gemini';
   }
   return 'local';
 }
@@ -49,11 +36,9 @@ export function getConfiguredEmbeddingProvider(): EmbeddingProvider {
 export function getConfiguredEmbeddingMetadata(): EmbeddingMetadata {
   const provider = getConfiguredEmbeddingProvider();
   const model =
-    provider === 'openai'
-      ? process.env.OPENAI_EMBEDDING_MODEL || 'text-embedding-3-small'
-      : provider === 'custom_openai'
-        ? process.env.CUSTOM_EMBEDDING_MODEL || 'text-embedding-3-small'
-        : 'local-fnv1a-hash';
+    provider === 'gemini'
+      ? process.env.GEMINI_EMBEDDING_MODEL || 'gemini-embedding-001'
+      : 'local-fnv1a-hash';
   return {
     provider,
     model,
@@ -63,11 +48,6 @@ export function getConfiguredEmbeddingMetadata(): EmbeddingMetadata {
   };
 }
 
-/**
- * Vectors from distinct neural providers/models occupy incompatible latent spaces
- * even when truncated/projected to identical 768 dimensionality. Re-embedding is mandatory
- * before switching query providers over previously indexed chunks.
- */
 export function areEmbeddingSpacesCompatible(
   indexedSpaceKey: string | undefined | null,
   querySpaceKey: string
@@ -76,9 +56,19 @@ export function areEmbeddingSpacesCompatible(
   return indexedSpaceKey.trim().toLowerCase() === querySpaceKey.trim().toLowerCase();
 }
 
+function l2Normalize(vec: number[]): number[] {
+  let norm = 0;
+  for (const v of vec) norm += v * v;
+  norm = Math.sqrt(norm);
+  if (norm > 0) {
+    return vec.map((v) => v / norm);
+  }
+  return vec;
+}
+
 /**
  * Deterministic 768-dim local feature-hash embedding used ONLY when
- * offline/test/demo mode has no live embedding API available.
+ * offline/test/demo mode has no live Gemini API key available.
  */
 export function localDeterministicEmbed(text: string): number[] {
   const vec = new Array<number>(EMBEDDING_DIM).fill(0);
@@ -98,13 +88,7 @@ export function localDeterministicEmbed(text: string): number[] {
     vec[idx] += 1;
   }
 
-  let norm = 0;
-  for (const v of vec) norm += v * v;
-  norm = Math.sqrt(norm);
-  if (norm > 0) {
-    for (let i = 0; i < vec.length; i++) vec[i] /= norm;
-  }
-  return vec;
+  return l2Normalize(vec);
 }
 
 export function cosineSimilarity(a: number[], b: number[]): number {
@@ -145,32 +129,38 @@ function extractRetryDelayMs(err: unknown, attempt: number): number | null {
   return Math.min(12_000 * (attempt + 1), 60_000);
 }
 
-async function callOpenAIEmbedWithRetry(
-  provider: 'openai' | 'custom_openai',
-  model: string,
-  inputs: string[]
-): Promise<number[][]> {
-  const maxAttempts = 4;
-  const client = createOpenAICompatibleClient(provider, 30_000);
+async function callGeminiEmbedWithRetry(model: string, inputs: string[]): Promise<number[][]> {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is missing for Gemini embeddings');
+  }
+  const ai = new GoogleGenAI({ apiKey });
+  const maxAttempts = 3;
+
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
-      const res = await client.embeddings.create({
+      const res = await ai.models.embedContent({
         model,
-        input: inputs,
-        dimensions: EMBEDDING_DIM,
+        contents: inputs,
+        config: {
+          outputDimensionality: EMBEDDING_DIM,
+          httpOptions: { timeout: 30_000 },
+        },
       });
-      const data = Array.isArray(res?.data) ? res.data : [];
-      if (data.length !== inputs.length) {
-        throw new Error(`OpenAI embedding API returned ${data.length} vectors for ${inputs.length} inputs`);
+      const embeddings = Array.isArray(res?.embeddings) ? res.embeddings : [];
+      if (embeddings.length !== inputs.length) {
+        throw new Error(
+          `Gemini embedding API returned ${embeddings.length} vectors for ${inputs.length} inputs`
+        );
       }
-      return data
-        .sort((a: { index: number }, b: { index: number }) => a.index - b.index)
-        .map((item: { embedding: number[] }) => {
-          if (!Array.isArray(item.embedding) || item.embedding.length !== EMBEDDING_DIM) {
-            throw new Error(`Embedding vector dimensionality mismatch (expected ${EMBEDDING_DIM})`);
-          }
-          return item.embedding;
-        });
+      return embeddings.map((item) => {
+        const vals = item?.values || [];
+        if (vals.length !== EMBEDDING_DIM) {
+          throw new Error(`Embedding vector dimensionality mismatch (expected ${EMBEDDING_DIM})`);
+        }
+        // Normalize truncated 768-dim Matryoshka vectors for accurate cosine retrieval
+        return l2Normalize(vals);
+      });
     } catch (err) {
       const delayMs = extractRetryDelayMs(err, attempt);
       if (delayMs !== null && attempt < maxAttempts - 1) {
@@ -180,14 +170,16 @@ async function callOpenAIEmbedWithRetry(
       throw err;
     }
   }
-  throw new Error('OpenAI embedding exhausted retries');
+  throw new Error('Gemini embedding exhausted retries');
 }
 
-export async function embedText(text: string): Promise<{ vector: number[]; provider: EmbeddingProvider }> {
+export async function embedText(
+  text: string
+): Promise<{ vector: number[]; provider: EmbeddingProvider }> {
   const meta = getConfiguredEmbeddingMetadata();
-  if (meta.provider === 'openai' || meta.provider === 'custom_openai') {
-    const [vector] = await callOpenAIEmbedWithRetry(meta.provider, meta.model, [text]);
-    return { vector, provider: meta.provider };
+  if (meta.provider === 'gemini') {
+    const [vector] = await callGeminiEmbedWithRetry(meta.model, [text]);
+    return { vector, provider: 'gemini' };
   }
 
   return { vector: localDeterministicEmbed(text), provider: 'local' };
@@ -204,7 +196,7 @@ export async function embedBatch(
   }
 
   const meta = getConfiguredEmbeddingMetadata();
-  if (meta.provider === 'openai' || meta.provider === 'custom_openai') {
+  if (meta.provider === 'gemini') {
     if (texts.length > MAX_LIVE_EMBED_CHUNKS_PER_DOC) {
       throw new Error(
         `Document produces ${texts.length} chunks, which exceeds the single-upload embedding budget (${MAX_LIVE_EMBED_CHUNKS_PER_DOC} chunks). Split large textbooks by chapter before indexing.`
@@ -214,10 +206,10 @@ export async function embedBatch(
     const vectors: number[][] = [];
     for (let i = 0; i < texts.length; i += BATCH_SIZE) {
       const slice = texts.slice(i, i + BATCH_SIZE);
-      const batchVecs = await callOpenAIEmbedWithRetry(meta.provider, meta.model, slice);
+      const batchVecs = await callGeminiEmbedWithRetry(meta.model, slice);
       vectors.push(...batchVecs);
     }
-    return { vectors, provider: meta.provider };
+    return { vectors, provider: 'gemini' };
   }
 
   return {

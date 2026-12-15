@@ -377,7 +377,36 @@ export async function identifyAndReserveBudget(params: {
     });
 
     if (rpcErr) {
-      // Fail closed if atomic ledger enforcement cannot execute cleanly
+      const strictLedger = (process.env.STRICT_COMMERCIAL_BUDGET_LEDGER || '').toLowerCase() === 'true';
+      if (!strictLedger) {
+        // Simplified academic quota check when commercial reservation RPC (Migration 014) is not applied
+        const { count: qToday } = await supabase!
+          .from('token_usage')
+          .select('id', { count: 'exact', head: true })
+          .eq('student_id', params.studentId)
+          .gte('created_at', startDayIso);
+        if ((qToday || 0) >= maxDailyStudentQuestions) {
+          return {
+            allowed: false,
+            requestId,
+            scope: 'student_questions',
+            reservedTokens: 0,
+            reservedUsd: 0,
+            used: qToday || 0,
+            quota: maxDailyStudentQuestions,
+            error: `Daily question limit reached (${maxDailyStudentQuestions}/day). Please resume tomorrow.`,
+          };
+        }
+        return {
+          allowed: true,
+          requestId,
+          reservedTokens: reserveTokens,
+          reservedUsd: reserveUsd,
+          used: qToday || 0,
+          quota: maxDailyStudentQuestions,
+        };
+      }
+      // Fail closed only when strict commercial ledger mode is explicitly enabled
       return {
         allowed: false,
         requestId,

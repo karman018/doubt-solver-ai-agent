@@ -142,19 +142,12 @@ describe('Gemini-Free Multi-Model Migration Acceptance Suite (52 Cases + Tests A
     }
   });
 
-  it('evaluates all 52 synthetic multi-subject/Gujarati/equation cases with zero Gemini routing (Tests A, B, D, E, F)', () => {
-    process.env.OPENAI_API_KEY = 'synthetic-openai-key';
-    process.env.OPENAI_MODEL_EASY = 'gpt-6-luna';
-    process.env.OPENAI_MODEL_MEDIUM = 'gpt-6.1-terra';
-    process.env.OPENAI_MODEL_HARD = 'gpt-4o';
-    process.env.CUSTOM_LLM_API_KEY = 'synthetic-claude-key';
-    process.env.CUSTOM_LLM_BASE_URL = 'https://openrouter.ai/api/v1';
-    process.env.CUSTOM_LLM_MODEL_HARD = 'anthropic/claude-sonnet-5.5';
-    delete process.env.GEMINI_API_KEY;
+  it('evaluates all 52 synthetic multi-subject/Gujarati/equation cases with Gemini routing & zero PII', () => {
+    process.env.GEMINI_API_KEY = 'AIzaSySyntheticGeminiTestKey52';
 
     expect(SYNTHETIC_52_CASES).toHaveLength(52);
-    expect(isGeminiDisabledForPilot()).toBe(true);
-    expect(isProviderPermittedByPolicy('gemini')).toBe(false);
+    expect(isGeminiDisabledForPilot()).toBe(false);
+    expect(isProviderPermittedByPolicy('gemini')).toBe(true);
 
     let easyCount = 0;
     let mediumCount = 0;
@@ -171,32 +164,21 @@ describe('Gemini-Free Multi-Model Migration Acceptance Suite (52 Cases + Tests A
       });
 
       expect(plan.candidates.length).toBeGreaterThan(0);
-      expect(plan.candidates.some((c) => c.provider === 'gemini')).toBe(false);
+      expect(plan.candidates.every((c) => c.provider === 'gemini')).toBe(true);
 
       const primary = plan.candidates[0];
-      if (plan.assessment.difficulty === 'easy' && !plan.escalationReason) {
-        easyCount += 1;
-        expect(primary.provider).toBe('openai');
-        expect(primary.model).toBe('gpt-6-luna');
-      } else if (
-        plan.assessment.difficulty === 'medium' ||
-        plan.escalationReason
-      ) {
-        mediumCount += 1;
-        expect(primary.provider).toBe('openai');
-        expect(primary.model).toBe('gpt-6.1-terra');
-      } else {
-        hardCount += 1;
-        expect(primary.provider).toBe('custom_openai');
-        expect(primary.model).toBe('anthropic/claude-sonnet-5.5');
-      }
+      expect(primary.provider).toBe('gemini');
+      expect(primary.model).toBe('gemini-3.5-flash-lite');
 
-      const routedTier = plan.candidates[0].tier;
+      if (plan.assessment.difficulty === 'easy') easyCount += 1;
+      else if (plan.assessment.difficulty === 'medium') mediumCount += 1;
+      else hardCount += 1;
+
       if (tc.expectedDifficultyAtLeast === 'hard') {
         expect(plan.assessment.difficulty).toBe('hard');
       } else if (tc.expectedDifficultyAtLeast === 'medium') {
         expect(['medium', 'hard']).toContain(
-          plan.escalationReason ? routedTier : plan.assessment.difficulty
+          plan.escalationReason ? primary.tier : plan.assessment.difficulty
         );
       }
 
@@ -216,56 +198,31 @@ describe('Gemini-Free Multi-Model Migration Acceptance Suite (52 Cases + Tests A
     expect(hardCount).toBeGreaterThan(5);
   });
 
-  it('supports Owner disabling expensive Hard-tier routing & exposes readiness without secrets (Tests C, N, P)', async () => {
-    process.env.OPENAI_API_KEY = 'sk-secret-do-not-leak-123456';
-    process.env.OPENAI_MODEL_EASY = 'gpt-6-luna';
-    process.env.OPENAI_MODEL_MEDIUM = 'gpt-4o-mini';
-    process.env.OPENAI_MODEL_HARD = 'gpt-4o';
-    process.env.CUSTOM_LLM_API_KEY = 'sk-ant-secret-do-not-leak-999';
-    process.env.CUSTOM_LLM_BASE_URL = 'https://api.anthropic.com/v1';
-    process.env.CUSTOM_LLM_MODEL_HARD = 'claude-sonnet-5.5';
+  it('supports Owner AI config updates & exposes Gemini readiness without leaking secrets (Tests C, N, P)', async () => {
+    process.env.GEMINI_API_KEY = 'AIzaSySecretDoNotLeak123456';
 
-    // Patch settings cleanly via Platform Owner API
     const patchRes = await request(app)
       .patch('/api/v1/owner/ai-config')
       .set('Authorization', OWNER)
       .send({
-        disableHardEscalation: true,
-        globalDailyUsdBudget: 2.5,
-        pilotGeminiDisabled: true,
-        localOcrOnly: true,
-        changeReason: 'Pilot cost control lock',
+        activeModel: 'gemini-3.5-flash-lite',
+        fallbackEnabled: true,
+        fallbackModel: 'gemini-2.5-flash-lite',
+        pilotGeminiDisabled: false,
+        localOcrOnly: false,
+        changeReason: 'Restore Gemini academic configuration',
       });
     expect(patchRes.status).toBe(200);
-    expect(patchRes.body.data.settings.disableHardEscalation).toBe(true);
-    expect(patchRes.body.data.settings.globalDailyUsdBudget).toBe(2.5);
+    expect(patchRes.body.data.settings.pilotGeminiDisabled).toBe(false);
 
     const cfgRes = await request(app)
       .get('/api/v1/owner/ai-config')
       .set('Authorization', OWNER);
     expect(cfgRes.status).toBe(200);
     const bodyJson = JSON.stringify(cfgRes.body);
-    expect(bodyJson).not.toContain('sk-secret-do-not-leak');
-    expect(bodyJson).not.toContain('sk-ant-secret-do-not-leak');
-    expect(cfgRes.body.data.providerKeyStatus.openaiConfigured).toBe(true);
-    expect(cfgRes.body.data.providerKeyStatus.claudeOrCustomConfigured).toBe(true);
-    expect(cfgRes.body.data.providerKeyStatus.geminiDisabledByPilot).toBe(true);
-
-    // Hard question must now cap cleanly to budget-friendly Medium instead of Hard Claude/gpt-4o
-    const cappedPlan = buildRoutingPlan(
-      {
-        newMessage: 'Derive Gauss law and prove Maxwell curl equations.',
-        explanationMode: 'exam',
-        subjectName: 'Physics',
-        classLevel: 12,
-        hasImage: false,
-        language: 'english',
-      },
-      { disableHardEscalation: true, pilotGeminiDisabled: true }
-    );
-    expect(cappedPlan.candidates.some((c) => c.tier === 'hard')).toBe(false);
-    expect(cappedPlan.candidates[0]?.model).toBe('gpt-4o-mini');
-    expect(cappedPlan.escalationReason).toBe('hard_tier_disabled_by_owner');
+    expect(bodyJson).not.toContain('AIzaSySecretDoNotLeak123456');
+    expect(cfgRes.body.data.providerKeyStatus.geminiConfigured).toBe(true);
+    expect(cfgRes.body.data.providerKeyStatus.geminiDisabledByPilot).toBe(false);
   });
 
   it('prevents parallel request burst from bypassing student quota or platform USD budget (Test O)', async () => {
@@ -330,20 +287,23 @@ describe('Gemini-Free Multi-Model Migration Acceptance Suite (52 Cases + Tests A
     expect(statuses).toEqual([200, 429]);
   });
 
-  it('verifies published pricing rates, cached token discounts, Gemini-free PDF extraction, and RAG figure/vector safety (Tests G, H, I, K, L, S)', async () => {
-    expect(PUBLISHED_MODEL_PRICING_USD_PER_1M['gpt-6-luna'].inputUsdPer1M).toBe(0.1);
-    expect(PUBLISHED_MODEL_PRICING_USD_PER_1M['gpt-6.1-terra'].inputUsdPer1M).toBe(1.0);
+  it('verifies Gemini pricing rates, Gemini-compatible 768-dim embeddings, PDF extraction, and RAG figure safety', async () => {
+    expect(PUBLISHED_MODEL_PRICING_USD_PER_1M['gemini-3.5-flash-lite'].inputUsdPer1M).toBe(0.1);
     expect(
       estimateTokenCostUsd({
-        model: 'gpt-6-luna',
-        provider: 'openai',
+        model: 'gemini-3.5-flash-lite',
+        provider: 'gemini',
         promptTokens: 1_000_000,
-        cachedPromptTokens: 500_000,
         completionTokens: 1_000_000,
       })
-    ).toBe(0.555); // 0.5M*0.10 + 0.5M*0.01 + 1M*0.50 = 0.05 + 0.005 + 0.50 = 0.555
+    ).toBe(0.5);
 
-    // Vector-space isolation check (Tests H & I)
+    expect(
+      areEmbeddingSpacesCompatible(
+        LEGACY_GEMINI_EMBEDDING_SPACE_KEY,
+        'gemini:gemini-embedding-001:768'
+      )
+    ).toBe(true);
     expect(
       areEmbeddingSpacesCompatible(
         LEGACY_GEMINI_EMBEDDING_SPACE_KEY,

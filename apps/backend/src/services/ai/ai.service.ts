@@ -1,8 +1,10 @@
+import { GoogleGenAI, ThinkingLevel, type Content, type Part } from '@google/genai';
 import { Response } from 'express';
 import {
   ExplanationMode,
   type GroundingStatus,
   type MessageVisual,
+  type PlatformAiSettings,
   type SourceCitation,
 } from '@doubtsolver/shared';
 import { buildSystemPrompt, buildContextMessages } from './prompt.builder';
@@ -14,34 +16,18 @@ import {
   type QuestionDifficulty,
 } from './model.router';
 import {
-  buildOpenAIChatParams,
-  buildOpenAIMultimodalUserContent,
-  createOpenAICompatibleClient,
   estimateTokenCostUsd,
   isGeminiDisabledForPilot,
   isLocalOcrOnlyPilot,
   isProviderPermittedByPolicy,
-  screenPromptForMinorSafety,
 } from './provider.adapter';
 import {
   recordProviderFailure,
   recordProviderSuccess,
 } from './model.registry';
-import {
-  getPlatformAiSettings,
-  recordProviderErrorEvent,
-} from '../platform-config.service';
-import type { PlatformAiSettings } from '@doubtsolver/shared';
+import { getPlatformAiSettings } from '../platform-config.service';
 
 // ── Timeout Configuration (ms) ────────────────────────────────────────────────
-// Separated by phase so slow first-token thinking and long legitimate streams
-// are handled differently from stalled or hung connections:
-// - Connect timeout (25s): opening the Gemini HTTP stream.
-// - First-token timeout (35s): waiting for the first text chunk (covers image
-//   upload parsing + initial model reasoning on Free Tier).
-// - Stream idle timeout (25s): max silent gap between consecutive chunks; allows
-//   long explanations (60s+) to finish while catching stalled streams quickly.
-// - SDK HTTP timeout (90s): upper transport bound per request.
 export const GEMINI_CONNECT_TIMEOUT_MS = Number(process.env.GEMINI_CONNECT_TIMEOUT_MS) || 25_000;
 export const GEMINI_FIRST_TOKEN_TIMEOUT_MS = Number(process.env.GEMINI_FIRST_TOKEN_TIMEOUT_MS) || 35_000;
 export const GEMINI_STREAM_IDLE_TIMEOUT_MS = Number(process.env.GEMINI_STREAM_IDLE_TIMEOUT_MS) || 25_000;
@@ -130,11 +116,57 @@ export interface AIResponse {
   retryCount?: number;
   escalationReason?: string;
   isDemo: boolean;
-  /** 'STOP' = complete, 'MAX_TOKENS' = truncated by token limit, 'RECITATION' = safety filter, etc. */
   finishReason: string;
   groundingStatus?: GroundingStatus;
   citations?: SourceCitation[];
   visuals?: MessageVisual[];
+}
+
+// ── Short-TTL Optional Response Cache (Cost Optimization) ──────────────────────
+
+const RESPONSE_CACHE_TTL_MS = Number(process.env.AI_RESPONSE_CACHE_TTL_MS ?? 300_000);
+const RESPONSE_CACHE_MAX_ENTRIES = 100;
+
+interface CachedAnswerEntry {
+  content: string;
+  model: string;
+  difficulty?: QuestionDifficulty;
+  expiresAtMs: number;
+}
+
+const shortAnswerCache = new Map<string, CachedAnswerEntry>();
+
+export function clearAiResponseCacheForTests(): void {
+  shortAnswerCache.clear();
+}
+
+function buildResponseCacheKey(opts: AIRequestOptions): string | null {
+  if (RESPONSE_CACHE_TTL_MS <= 0 || process.env.NODE_ENV === 'test') return null;
+  if (opts.conversationHistory.length > 0 || opts.imageBase64 || opts.ragContext) return null;
+  const prompt = (opts.newMessage || '').trim().toLowerCase();
+  if (prompt.length < 6 || prompt.length > 400) return null;
+  return `${opts.schoolId || 'default'}::${opts.classLevel}::${opts.subjectName}::${opts.language}::${opts.explanationMode}::${prompt}`;
+}
+
+function getCachedAnswer(key: string): CachedAnswerEntry | null {
+  const hit = shortAnswerCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAtMs) {
+    shortAnswerCache.delete(key);
+    return null;
+  }
+  return hit;
+}
+
+function setCachedAnswer(key: string, entry: Omit<CachedAnswerEntry, 'expiresAtMs'>): void {
+  if (shortAnswerCache.size >= RESPONSE_CACHE_MAX_ENTRIES) {
+    const oldestKey = shortAnswerCache.keys().next().value;
+    if (oldestKey) shortAnswerCache.delete(oldestKey);
+  }
+  shortAnswerCache.set(key, {
+    ...entry,
+    expiresAtMs: Date.now() + RESPONSE_CACHE_TTL_MS,
+  });
 }
 
 // ── Image Validation ──────────────────────────────────────────────────────────
@@ -174,7 +206,6 @@ export function validateAndParseImage(imageBase64: string): ParsedImage {
     throw new Error('Image is too large. Maximum allowed size is 5MB.');
   }
 
-  // Verify magic bytes match declared MIME type
   const isJpeg = buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
   const isPng =
     buffer.length >= 8 &&
@@ -204,9 +235,9 @@ export function validateAndParseImage(imageBase64: string): ParsedImage {
 
 // ── Demo content ──────────────────────────────────────────────────────────────
 
-const DEMO_DEFAULT = `**[DEMO MODE — No AI API key configured]**
+const DEMO_DEFAULT = `**[DEMO MODE — No Gemini API key configured]**
 
-Add your \`OPENAI_API_KEY\` (or \`CUSTOM_LLM_API_KEY\`) to \`apps/backend/.env\` and restart the backend for real AI explanations.
+Add your \`GEMINI_API_KEY\` to \`apps/backend/.env\` and restart the backend for real Google Gemini AI explanations.
 
 ---
 
@@ -221,7 +252,7 @@ Imagine you are sitting in a school bus. When the bus suddenly brakes, you lurch
 **Formula:** $\\sum F = 0 \\Rightarrow a = 0$
 
 ---
-*⚠️ Demo Mode — configure OPENAI_API_KEY for real responses*`;
+*⚠️ Demo Mode — configure GEMINI_API_KEY for real responses*`;
 
 const DEMO_PRACTICE = `**[DEMO MODE]** Sample practice question:
 
@@ -237,9 +268,9 @@ $$h = \\frac{400}{20} = 20 \\text{ m}$$
 
 **Answer: h = 20 m**`;
 
-const DEMO_GUJARATI = `**[DEMO MODE — કોઈ AI API કી સેટ કરેલી નથી]**
+const DEMO_GUJARATI = `**[DEMO MODE — કોઈ Gemini API કી સેટ કરેલી નથી]**
 
-વાસ્તવિક AI સમજૂતી માટે \`apps/backend/.env\` માં \`OPENAI_API_KEY\` ઉમેરો.
+વાસ્તવિક AI સમજૂતી માટે \`apps/backend/.env\` માં \`GEMINI_API_KEY\` ઉમેરો.
 
 ---
 
@@ -254,7 +285,7 @@ const DEMO_GUJARATI = `**[DEMO MODE — કોઈ AI API કી સેટ કર
 જ્યાં $F$ = બળ (Newton), $m$ = દળ (kg), અને $a$ = પ્રવેગ ($\\text{m/s}^2$) છે.
 
 ---
-*⚠️ Demo Mode — configure OPENAI_API_KEY for real responses*`;
+*⚠️ Demo Mode — configure GEMINI_API_KEY for real responses*`;
 
 function getDemoContent(mode: ExplanationMode, language: string): string {
   if (language === 'gujarati' && mode !== 'practice') return DEMO_GUJARATI;
@@ -265,10 +296,17 @@ function getDemoContent(mode: ExplanationMode, language: string): string {
 
 function classifyProviderError(raw: string): AiErrorCategory {
   const r = raw.toLowerCase();
-  if (r.includes('api key not valid') || r.includes('unauthenticated') || r.includes('401') || r.includes('access_token_type_unsupported')) {
+  if (
+    r.includes('api key not valid') ||
+    r.includes('api_key_invalid') ||
+    r.includes('unauthenticated') ||
+    r.includes('401') ||
+    r.includes('403') ||
+    r.includes('permission_denied')
+  ) {
     return 'auth_error';
   }
-  if (r.includes('quota') || r.includes('resource_exhausted') || r.includes('429')) {
+  if (r.includes('quota') || r.includes('resource_exhausted') || r.includes('429') || r.includes('rate limit')) {
     return 'quota_exceeded';
   }
   if (r.includes('503') || r.includes('unavailable') || r.includes('high demand') || r.includes('overloaded')) {
@@ -277,33 +315,45 @@ function classifyProviderError(raw: string): AiErrorCategory {
   if (r.includes('not found') || r.includes('404') || r.includes('is not supported for generatecontent')) {
     return 'invalid_model';
   }
+  if (r.includes('timeout') || r.includes('deadline_exceeded') || r.includes('etimedout')) {
+    return 'connect_timeout';
+  }
   return 'provider_error';
 }
 
 function friendlyError(raw: string): string {
   const r = raw.toLowerCase();
-  if (r.includes('api key not valid') || r.includes('unauthenticated') || r.includes('401')) {
-    return 'The AI service is not configured correctly. Please contact your teacher.';
+  if (r.includes('api key not valid') || r.includes('api_key_invalid') || r.includes('unauthenticated') || r.includes('401') || r.includes('403')) {
+    return 'The configured GEMINI_API_KEY is invalid or lacks permission. Please verify GEMINI_API_KEY in apps/backend/.env.';
   }
-  if (r.includes('access_token_type_unsupported')) {
-    return 'The AI service key is not supported. Please contact your teacher.';
+  if (r.includes('quota') || r.includes('resource_exhausted') || r.includes('429') || r.includes('rate limit')) {
+    return 'Gemini API rate limit or quota reached. Please wait a minute and try again.';
   }
-  if (r.includes('quota') || r.includes('resource_exhausted') || r.includes('429')) {
-    return 'AI usage limit reached. Please wait a few minutes and try again.';
+  if (r.includes('not found') || r.includes('404') || r.includes('is not supported')) {
+    return 'The configured Gemini model is unavailable or unsupported. Check GEMINI_MODEL in apps/backend/.env.';
   }
-  if (r.includes('not found') || r.includes('404')) {
-    return 'The AI model is currently unavailable. Please contact your teacher.';
+  if (r.includes('timeout') || r.includes('deadline_exceeded') || r.includes('etimedout')) {
+    return 'Gemini took too long to respond. Please try again.';
   }
-  if (r.includes('timeout') || r.includes('deadline_exceeded')) {
-    return 'The AI took too long to respond. Please try again.';
+  if (r.includes('fetch failed') || r.includes('enotfound') || r.includes('econnreset') || r.includes('network')) {
+    return 'Network error while reaching Google Gemini API. Please check internet connectivity and try again.';
   }
-  if (r.includes('503') || r.includes('unavailable')) {
-    return 'The AI service is temporarily unavailable. Please try again in a moment.';
+  if (r.includes('503') || r.includes('unavailable') || r.includes('overloaded')) {
+    return 'Google Gemini is temporarily busy. Please try again in a moment.';
   }
-  return 'AI service error. Please try again.';
+  return 'Gemini AI service error. Please try again.';
 }
 
-// ── SSE helpers (exported for early preprocessing lifecycle in controller) ───
+function toGeminiThinkingLevel(level?: 'minimal' | 'low' | 'medium' | 'high'): ThinkingLevel | undefined {
+  if (!level) return undefined;
+  if (level === 'minimal') return ThinkingLevel.MINIMAL;
+  if (level === 'low') return ThinkingLevel.LOW;
+  if (level === 'medium') return ThinkingLevel.MEDIUM;
+  if (level === 'high') return ThinkingLevel.HIGH;
+  return undefined;
+}
+
+// ── SSE helpers ───────────────────────────────────────────────────────────────
 
 export function initSseStream(res: Response): void {
   if (!res.headersSent) {
@@ -427,11 +477,8 @@ async function nextWithTimeout<T>(
 }
 
 function logDiagnostics(diag: StreamTimingDiagnostics): void {
-  // Never logs API keys, student messages, uploaded images, or access tokens
   console.info('[AI Diagnostics]', JSON.stringify(diag));
 }
-
-// ── AI Service ────────────────────────────────────────────────────────────────
 
 export class StreamAttemptError extends Error {
   constructor(
@@ -445,40 +492,86 @@ export class StreamAttemptError extends Error {
   }
 }
 
+function buildGeminiContents(params: {
+  history: HistoryTurn[];
+  userText: string;
+  parsedImage: ParsedImage | null;
+  referenceVisualImages?: AIRequestOptions['referenceVisualImages'];
+}): Content[] {
+  const contents: Content[] = [];
+  for (const turn of params.history) {
+    const parts: Part[] = [];
+    if (turn.role === 'user' && turn.imageBase64) {
+      try {
+        const img = validateAndParseImage(turn.imageBase64);
+        parts.push({ inlineData: { mimeType: img.mimeType, data: img.data } });
+      } catch {
+        // Ignore corrupt historical image attachment
+      }
+    }
+    if (turn.content?.trim()) {
+      parts.push({ text: turn.content });
+    }
+    if (parts.length > 0) {
+      contents.push({
+        role: turn.role === 'assistant' ? 'model' : 'user',
+        parts,
+      });
+    }
+  }
+
+  const currentParts: Part[] = [];
+  if (params.referenceVisualImages && params.referenceVisualImages.length > 0) {
+    for (const refImg of params.referenceVisualImages) {
+      currentParts.push({
+        text: `[SYSTEM-ATTACHED SCHOOL DOCUMENT REFERENCE FIGURE ${refImg.visualId} | Source: ${refImg.label}. Cite inline using [[visual:${refImg.visualId}]] if relevant. NEVER say the student uploaded this figure.]`,
+      });
+      currentParts.push({
+        inlineData: { mimeType: refImg.mimeType, data: refImg.dataBase64 },
+      });
+    }
+  }
+
+  if (params.parsedImage) {
+    currentParts.push({
+      inlineData: { mimeType: params.parsedImage.mimeType, data: params.parsedImage.data },
+    });
+  }
+  currentParts.push({ text: params.userText });
+  contents.push({ role: 'user', parts: currentParts });
+  return contents;
+}
+
 export class AIService {
   constructor() {
     const providers = getAvailableProviders();
     const geminiDisabled = isGeminiDisabledForPilot();
-    const geminiPermitted = !geminiDisabled && isProviderPermittedByPolicy('gemini');
-    const active: string[] = [];
-    if (providers.openai) active.push('OpenAI');
-    if (providers.customOpenAI) active.push('Custom OpenAI-Compatible');
-    if (providers.gemini && geminiPermitted) active.push('Google Gemini');
 
-    if (active.length > 0) {
-      console.log(`[AI] Permitted providers configured: ${active.join(', ')}`);
-      if (providers.openai) {
-        console.log('[AI] Easy Model:', process.env.OPENAI_MODEL_EASY || 'gpt-6-luna');
-      }
-      if (providers.gemini && geminiPermitted) {
-        console.log('[AI] Gemini Model:', process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite');
-      }
+    if (providers.gemini && !geminiDisabled) {
+      console.log('[AI] Provider configured: Google Gemini (@google/genai)');
+      console.log('[AI] Gemini Model:', process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite');
     } else if (providers.gemini && geminiDisabled) {
-      console.warn(
-        '[AI] GEMINI_API_KEY is present in env but DISABLED by pilot policy (PILOT_GEMINI_DISABLED=true). Configure OPENAI_API_KEY or CUSTOM_LLM_API_KEY for live answers.'
-      );
+      console.warn('[AI] GEMINI_API_KEY is present in env but disabled by PILOT_GEMINI_DISABLED=true.');
     } else {
       console.warn(
-        '[AI] No live AI provider configured — add OPENAI_API_KEY (recommended) or CUSTOM_LLM_API_KEY to apps/backend/.env'
+        '[AI] No GEMINI_API_KEY configured — running in Demo Mode. Add GEMINI_API_KEY to apps/backend/.env for real Gemini answers.'
       );
     }
+  }
+
+  protected createGeminiClient(): GoogleGenAI {
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    if (!apiKey) {
+      throw new Error('GEMINI_API_KEY is missing.');
+    }
+    return new GoogleGenAI({ apiKey });
   }
 
   get isDemo(): boolean {
     if ((process.env.AI_PROVIDER || '').toLowerCase() === 'demo') return true;
     const p = getAvailableProviders();
     const geminiAllowed = !isGeminiDisabledForPilot() && isProviderPermittedByPolicy('gemini');
-    return !(geminiAllowed && p.gemini) && !p.openai && !p.customOpenAI;
+    return !(geminiAllowed && p.gemini);
   }
 
   async streamResponse(opts: AIRequestOptions, res: Response): Promise<AIResponse> {
@@ -486,7 +579,7 @@ export class AIService {
     if (platformSettings.aiKillSwitchEnabled) {
       errorSseStream(
         res,
-        'AI tutoring is temporarily paused by the platform administrator. Please try again shortly.',
+        'AI tutoring is temporarily paused by the administrator. Please try again shortly.',
         false,
         'provider_error'
       );
@@ -495,21 +588,14 @@ export class AIService {
 
     const providers = getAvailableProviders();
     const geminiDisabled = isGeminiDisabledForPilot(platformSettings);
-    const localOcrOnly = isLocalOcrOnlyPilot(platformSettings);
-    const hasPermittedLiveProvider =
-      Boolean(providers.openai && isProviderPermittedByPolicy('openai', platformSettings)) ||
-      Boolean(providers.customOpenAI && isProviderPermittedByPolicy('custom_openai', platformSettings)) ||
-      Boolean(!geminiDisabled && providers.gemini && isProviderPermittedByPolicy('gemini', platformSettings));
+    const hasGeminiLive = Boolean(
+      !geminiDisabled && providers.gemini && isProviderPermittedByPolicy('gemini', platformSettings)
+    );
 
-    if (!hasPermittedLiveProvider) {
-      const explicitRequireLive =
-        (process.env.REQUIRE_LIVE_AI || '').toLowerCase() === 'true' ||
-        (geminiDisabled &&
-          process.env.NODE_ENV !== 'test' &&
-          (process.env.AI_PROVIDER || '').toLowerCase() !== 'demo');
-      if (explicitRequireLive) {
+    if (!hasGeminiLive) {
+      if ((process.env.REQUIRE_LIVE_AI || '').toLowerCase() === 'true') {
         const msg =
-          'No live non-Gemini AI provider is configured (Gemini is disabled for this pilot). Add OPENAI_API_KEY or CUSTOM_LLM_API_KEY to enable live AI answers.';
+          'GEMINI_API_KEY is not configured on the backend. Add GEMINI_API_KEY to apps/backend/.env to enable live AI answers.';
         errorSseStream(res, msg, false, 'auth_error');
         throw new Error(msg);
       }
@@ -520,30 +606,51 @@ export class AIService {
       return this.streamDemo(opts, res);
     }
 
-    // Optional minor-safety screening hook (when AI_MODERATION_ENABLED=true)
-    const safety = await screenPromptForMinorSafety(opts.newMessage);
-    if (!safety.allowed) {
-      errorSseStream(
-        res,
-        safety.reason || 'This prompt could not be processed under student safety guidelines.',
-        false,
-        'provider_error'
-      );
-      throw new Error(safety.reason || 'Safety check blocked prompt');
-    }
-
-    // Validate image BEFORE touching SSE headers so invalid uploads get a clean 400 JSON error
     let parsedImage: ParsedImage | null = null;
     if (opts.imageBase64) {
       parsedImage = validateAndParseImage(opts.imageBase64);
     }
 
-    // When local OCR mode is active, never send student photos to cloud vision APIs;
-    // confirmed OCR text routes cleanly as text alongside any school textbook diagrams.
-    const cloudStudentImage = localOcrOnly ? null : parsedImage;
-    const hasAnyImage = localOcrOnly
-      ? false
-      : Boolean(parsedImage) || opts.conversationHistory.some((m) => Boolean(m.imageBase64));
+    // Check short-TTL response cache for text-only stateless doubts (avoids duplicate API calls)
+    const cacheKey = buildResponseCacheKey(opts);
+    if (cacheKey) {
+      const cached = getCachedAnswer(cacheKey);
+      if (cached) {
+        const cachedResp: AIResponse = {
+          content: cached.content,
+          promptTokens: 0,
+          completionTokens: 0,
+          model: cached.model,
+          provider: 'gemini',
+          difficulty: cached.difficulty,
+          estimatedCostUsd: 0,
+          isEstimatedCost: true,
+          retryCount: 0,
+          isDemo: false,
+          finishReason: 'STOP',
+          groundingStatus: opts.groundingStatus,
+          citations: opts.citations,
+          visuals: opts.visuals,
+        };
+        setSseHeaders(res);
+        sseWrite(res, { status: 'streaming' });
+        sseWrite(res, { delta: cached.content });
+        if (opts.onBeforeEnd) {
+          sseWrite(res, { status: 'saving' });
+          await opts.onBeforeEnd(cachedResp);
+        }
+        sseEnd(res, 'STOP', {
+          groundingStatus: opts.groundingStatus,
+          citations: opts.citations,
+          visuals: opts.visuals,
+          clientRequestId: opts.clientRequestId,
+        });
+        return cachedResp;
+      }
+    }
+
+    const hasAnyImage =
+      Boolean(parsedImage) || opts.conversationHistory.some((m) => Boolean(m.imageBase64));
 
     const plan = buildRoutingPlan(
       {
@@ -559,20 +666,14 @@ export class AIService {
         activeModel: platformSettings.activeModel,
         fallbackEnabled: platformSettings.fallbackEnabled,
         fallbackModel: platformSettings.fallbackModel,
-        easyModel: platformSettings.easyModel,
-        easyReasoningEffort: platformSettings.easyReasoningEffort,
-        easyMaxOutputTokens: platformSettings.easyMaxOutputTokens,
-        blockGeminiChatFallback: platformSettings.blockGeminiChatFallback,
         pilotGeminiDisabled: geminiDisabled,
-        disableHardEscalation: platformSettings.disableHardEscalation,
       }
     );
 
     if (plan.candidates.length === 0) {
       if (process.env.NODE_ENV !== 'test' || process.env.REQUIRE_LIVE_AI === 'true') {
-        const msg =
-          'No live permitted AI model is available under current pilot configuration (Gemini disabled).';
-        errorSseStream(res, msg, false, 'auth_error');
+        const msg = 'No live Gemini model candidate is available (check GEMINI_API_KEY and circuit status).';
+        errorSseStream(res, msg, false, 'provider_error');
         throw new Error(msg);
       }
       return this.streamDemo(opts, res);
@@ -581,50 +682,57 @@ export class AIService {
     setSseHeaders(res);
     sseWrite(res, { status: 'waiting' });
 
-    const failedAuthProviders = new Set<string>();
-    let escalationReason = plan.escalationReason;
     let retryCount = 0;
+    let escalationReason = plan.escalationReason;
 
     for (let idx = 0; idx < plan.candidates.length; idx++) {
       const candidate = plan.candidates[idx];
-      if (candidate.provider === 'gemini') continue;
-      if (failedAuthProviders.has(candidate.provider)) continue;
 
       try {
-        const resObj = await this.streamOpenAIAttempt(
+        const resObj = await this.streamGeminiAttempt(
           opts,
           res,
-          cloudStudentImage,
+          parsedImage,
           candidate,
           plan.assessment,
           platformSettings,
           escalationReason,
           retryCount
         );
-        recordProviderSuccess(candidate.provider);
+        recordProviderSuccess('gemini');
+        if (cacheKey && resObj.finishReason === 'STOP' && resObj.content.trim().length > 0) {
+          setCachedAnswer(cacheKey, {
+            content: resObj.content,
+            model: resObj.model,
+            difficulty: resObj.difficulty,
+          });
+        }
         return resObj;
       } catch (err) {
         if (err instanceof StreamAttemptError) {
-          if (err.category === 'auth_error') {
-            failedAuthProviders.add(candidate.provider);
-          } else if (
+          if (
             err.category === 'provider_error' ||
             err.category === 'connect_timeout' ||
             err.category === 'first_token_timeout' ||
             err.category === 'stream_idle_timeout'
           ) {
-            recordProviderFailure(candidate.provider);
+            recordProviderFailure('gemini');
           }
 
-          const hasRemaining = plan.candidates
-            .slice(idx + 1)
-            .some((next) => next.provider !== 'gemini' && !failedAuthProviders.has(next.provider));
+          // Bounded single retry only for non-auth, non-quota pre-stream transient errors
+          const canRetryNext =
+            err.retryable &&
+            retryCount < 1 &&
+            idx + 1 < plan.candidates.length &&
+            err.category !== 'auth_error' &&
+            err.category !== 'quota_exceeded' &&
+            !res.writableEnded;
 
-          if (err.retryable && hasRemaining && !res.writableEnded) {
+          if (canRetryNext) {
             retryCount += 1;
-            escalationReason = `${candidate.tier}_to_next_due_to_${err.category || 'error'}`;
+            escalationReason = `fallback_due_to_${err.category || 'error'}`;
             console.warn(
-              `[AI Router] Fallback/escalation from ${candidate.provider}:${candidate.model} (${err.category || 'error'}) to next model`
+              `[Gemini Router] Falling back from ${candidate.model} (${err.category || 'error'}) to ${plan.candidates[idx + 1].model}`
             );
             continue;
           }
@@ -640,7 +748,7 @@ export class AIService {
           throw new Error(err.userFacingMessage);
         }
 
-        const msg = err instanceof Error ? err.message : 'AI service error. Please try again.';
+        const msg = err instanceof Error ? err.message : 'Gemini AI service error. Please try again.';
         if (!res.writableEnded) {
           if (opts.onBeforeError) {
             try {
@@ -653,7 +761,7 @@ export class AIService {
       }
     }
 
-    const fallbackExhaustedMsg = 'All configured AI models failed to respond. Please try again.';
+    const fallbackExhaustedMsg = 'Google Gemini failed to respond. Please try again.';
     if (!res.writableEnded) {
       if (opts.onBeforeError) {
         try {
@@ -701,9 +809,9 @@ export class AIService {
     return result;
   }
 
-  // ── OpenAI & OpenAI-Compatible Attempt ────────────────────────────────────
+  // ── Google Gemini Streaming Attempt ───────────────────────────────────────
 
-  private async streamOpenAIAttempt(
+  protected async streamGeminiAttempt(
     opts: AIRequestOptions,
     res: Response,
     parsedImage: ParsedImage | null,
@@ -713,12 +821,7 @@ export class AIService {
     escalationReason?: string,
     retryCount = 0
   ): Promise<AIResponse> {
-    const providerKind = candidate.provider === 'custom_openai' ? 'custom_openai' : 'openai';
-    const client = createOpenAICompatibleClient(
-      providerKind,
-      platformSettings.httpTimeoutMs || GEMINI_HTTP_TIMEOUT_MS
-    );
-
+    const ai = this.createGeminiClient();
     const systemPrompt = buildSystemPrompt({
       classLevel: opts.classLevel,
       subjectName: opts.subjectName,
@@ -738,43 +841,24 @@ export class AIService {
     const model = candidate.model;
     const userText =
       opts.newMessage?.trim() ||
-      (parsedImage ? 'Please read this image carefully and solve the question shown.' : 'Please help me.');
+      (parsedImage
+        ? 'Please read this uploaded question image carefully and solve it step-by-step. If any part of the photo is blurry or unreadable, explicitly mention which part is unclear instead of guessing.'
+        : 'Please help me.');
 
-    const localOcrOnly = isLocalOcrOnlyPilot(platformSettings);
-    const mapTurnContent = (text: string, imgBase64?: string) => {
-      if (localOcrOnly || !candidate.supportsVision || !imgBase64) return text;
-      try {
-        const parsed = validateAndParseImage(imgBase64);
-        return buildOpenAIMultimodalUserContent(text, true, parsed, undefined);
-      } catch {
-        return text;
-      }
-    };
-
-    const messages = [
-      { role: 'system' as const, content: systemPrompt },
-      ...contextHistory.map((m) => ({
-        role: m.role as 'user' | 'assistant',
-        content: m.role === 'user' ? mapTurnContent(m.content, m.imageBase64) : m.content,
-      })),
-      {
-        role: 'user' as const,
-        content: buildOpenAIMultimodalUserContent(
-          userText,
-          candidate.supportsVision,
-          parsedImage,
-          opts.referenceVisualImages
-        ),
-      },
-    ];
+    const contents = buildGeminiContents({
+      history: contextHistory,
+      userText,
+      parsedImage,
+      referenceVisualImages: opts.referenceVisualImages,
+    });
 
     const reqStartMs = Date.now();
     const diag: StreamTimingDiagnostics = {
       requestStart: new Date(reqStartMs).toISOString(),
-      provider: candidate.provider,
+      provider: 'gemini',
       model,
       difficulty: assessment.difficulty,
-      reasoningEffort: candidate.reasoningEffort,
+      reasoningEffort: candidate.thinkingLevel,
       escalationReason,
       imageMs: opts.imageMs,
       ragMs: opts.ragMs,
@@ -784,8 +868,6 @@ export class AIService {
     };
 
     let fullContent = '';
-    let pendingEasyBuffer = '';
-    const useEasyConfidenceGuard = candidate.tier === 'easy';
     let promptTokens = 0;
     let cachedPromptTokens = 0;
     let completionTokens = 0;
@@ -793,6 +875,7 @@ export class AIService {
     let receivedFirstDelta = false;
     let clientDisconnected = Boolean(opts.abortSignal?.aborted);
     const abortController = new AbortController();
+
     const onExternalAbort = () => {
       clientDisconnected = true;
       abortController.abort();
@@ -808,32 +891,39 @@ export class AIService {
     res.on('close', onClose);
 
     try {
-      const openOpenAIStream = async (includeUsage: boolean) =>
-        client.chat.completions.create(
-          buildOpenAIChatParams({
-            provider: providerKind,
-            model,
-            messages,
-            stream: true,
-            includeUsage,
-            platformSettings,
-            maxTokensOverride: candidate.maxOutputTokensOverride,
-            reasoningEffort: candidate.reasoningEffort,
-          }),
-          { signal: abortController.signal }
-        );
+      const thinkingLevel = /^gemini-3/i.test(model)
+        ? toGeminiThinkingLevel(candidate.thinkingLevel)
+        : undefined;
+      const maxOutputTokens = Math.min(
+        candidate.maxOutputTokensOverride ?? platformSettings.maxOutputTokens ?? 2048,
+        2048
+      );
 
-      let stream;
-      try {
-        stream = await openOpenAIStream(true);
-      } catch (openErr) {
-        const openMsg = openErr instanceof Error ? openErr.message : String(openErr);
-        if (openMsg.includes('stream_options') || openMsg.includes('400')) {
-          stream = await openOpenAIStream(false);
-        } else {
-          throw openErr;
-        }
-      }
+      let connectTimer: ReturnType<typeof setTimeout> | null = null;
+      const stream = await Promise.race([
+        ai.models.generateContentStream({
+          model,
+          contents,
+          config: {
+            systemInstruction: systemPrompt,
+            temperature: platformSettings.temperature ?? 0.35,
+            maxOutputTokens,
+            abortSignal: abortController.signal,
+            httpOptions: {
+              timeout: platformSettings.httpTimeoutMs || GEMINI_HTTP_TIMEOUT_MS,
+            },
+            ...(thinkingLevel ? { thinkingConfig: { thinkingLevel } } : {}),
+          },
+        }),
+        new Promise<never>((_, reject) => {
+          connectTimer = setTimeout(() => {
+            abortController.abort();
+            reject(new Error('connect_timeout'));
+          }, platformSettings.connectTimeoutMs || GEMINI_CONNECT_TIMEOUT_MS);
+        }),
+      ]).finally(() => {
+        if (connectTimer !== null) clearTimeout(connectTimer);
+      });
 
       diag.connectMs = Date.now() - reqStartMs;
       const iterator = stream[Symbol.asyncIterator]();
@@ -848,6 +938,7 @@ export class AIService {
           ? platformSettings.streamIdleTimeoutMs || GEMINI_STREAM_IDLE_TIMEOUT_MS
           : platformSettings.firstTokenTimeoutMs || GEMINI_FIRST_TOKEN_TIMEOUT_MS;
         const timeoutCode = receivedFirstDelta ? 'stream_idle_timeout' : 'first_token_timeout';
+
         const step = await nextWithTimeout(iterator, timeoutMs, timeoutCode, abortController);
         if (step.done) break;
 
@@ -855,71 +946,31 @@ export class AIService {
           throw new Error('client_disconnect');
         }
 
-        const chunk = step.value as {
-          choices?: Array<{ delta?: { content?: string }; finish_reason?: string | null }>;
-          usage?: { prompt_tokens?: number; completion_tokens?: number };
-        };
-        const delta = chunk.choices?.[0]?.delta?.content ?? '';
+        const chunk = step.value;
+        const delta = chunk.text ?? '';
         const now = Date.now();
         if (delta) {
           fullContent += delta;
-          if (useEasyConfidenceGuard && !receivedFirstDelta) {
-            pendingEasyBuffer += delta;
-            if (pendingEasyBuffer.trim().length >= 35) {
-              receivedFirstDelta = true;
-              diag.ttftMs = now - reqStartMs;
-              sseWrite(res, { status: 'streaming' });
-              sseWrite(res, { delta: pendingEasyBuffer });
-              pendingEasyBuffer = '';
-            }
+          if (!receivedFirstDelta) {
+            receivedFirstDelta = true;
+            diag.ttftMs = now - reqStartMs;
+            sseWrite(res, { status: 'streaming' });
           } else {
-            if (!receivedFirstDelta) {
-              receivedFirstDelta = true;
-              diag.ttftMs = now - reqStartMs;
-              sseWrite(res, { status: 'streaming' });
-            } else {
-              diag.maxChunkGapMs = Math.max(diag.maxChunkGapMs, now - lastChunkMs);
-            }
-            sseWrite(res, { delta });
+            diag.maxChunkGapMs = Math.max(diag.maxChunkGapMs, now - lastChunkMs);
           }
+          sseWrite(res, { delta });
           lastChunkMs = now;
         }
-        const rawFinish = chunk.choices?.[0]?.finish_reason;
-        if (rawFinish) {
-          finishReason = rawFinish === 'length' ? 'MAX_TOKENS' : rawFinish.toUpperCase();
-        }
-        if (chunk.usage) {
-          promptTokens = chunk.usage.prompt_tokens ?? promptTokens;
-          const usageDetails = (
-            chunk.usage as { prompt_tokens_details?: { cached_tokens?: number } }
-          ).prompt_tokens_details;
-          cachedPromptTokens = usageDetails?.cached_tokens ?? cachedPromptTokens;
-          completionTokens = chunk.usage.completion_tokens ?? completionTokens;
-        }
-      }
 
-      if (useEasyConfidenceGuard && !receivedFirstDelta && pendingEasyBuffer.trim().length > 0) {
-        const trimmedBuf = pendingEasyBuffer.trim();
-        const isLowConfidenceRefusal =
-          trimmedBuf.length < 25 ||
-          /^(i'?m sorry|i cannot|i'?m not sure|unable to verify|cannot answer)/i.test(trimmedBuf);
-        if (isLowConfidenceRefusal) {
-          diag.errorCategory = 'empty_response';
-          diag.finalState = 'failed';
-          logDiagnostics(diag);
-          throw new StreamAttemptError(
-            'Low-confidence easy response; escalating.',
-            false,
-            true,
-            'Escalating to stronger reasoning model.',
-            'empty_response'
-          );
+        const rawFinish = chunk.candidates?.[0]?.finishReason;
+        if (rawFinish) {
+          finishReason = String(rawFinish).toUpperCase();
         }
-        receivedFirstDelta = true;
-        diag.ttftMs = Date.now() - reqStartMs;
-        sseWrite(res, { status: 'streaming' });
-        sseWrite(res, { delta: pendingEasyBuffer });
-        pendingEasyBuffer = '';
+        if (chunk.usageMetadata) {
+          promptTokens = chunk.usageMetadata.promptTokenCount ?? promptTokens;
+          cachedPromptTokens = chunk.usageMetadata.cachedContentTokenCount ?? cachedPromptTokens;
+          completionTokens = chunk.usageMetadata.candidatesTokenCount ?? completionTokens;
+        }
       }
 
       diag.totalGenerationMs = Date.now() - reqStartMs;
@@ -929,19 +980,29 @@ export class AIService {
         diag.errorCategory = 'empty_response';
         diag.finalState = 'failed';
         logDiagnostics(diag);
-        const emptyMsg = 'The AI returned an empty response. Please try again.';
-        throw new StreamAttemptError(emptyMsg, false, true, emptyMsg, 'empty_response');
+        const emptyMsg =
+          finishReason === 'SAFETY'
+            ? 'The AI could not answer this request due to content safety rules. Please rephrase your science question.'
+            : 'The AI returned an empty response. Please try again.';
+        throw new StreamAttemptError(
+          emptyMsg,
+          false,
+          finishReason !== 'SAFETY',
+          emptyMsg,
+          'empty_response'
+        );
       }
 
       if (finishReason === 'MAX_TOKENS') {
-        const notice = '\n\n---\n*The response reached the length limit. Click "Continue Answer" or ask a follow-up question.*';
+        const notice =
+          '\n\n---\n*The response reached the length limit. Click "Continue Answer" or ask a follow-up question.*';
         fullContent += notice;
         sseWrite(res, { delta: notice });
       }
 
       const estimatedCostUsd = estimateTokenCostUsd({
         model,
-        provider: candidate.provider,
+        provider: 'gemini',
         promptTokens,
         cachedPromptTokens,
         completionTokens,
@@ -955,9 +1016,9 @@ export class AIService {
         promptTokens,
         completionTokens,
         model,
-        provider: candidate.provider,
+        provider: 'gemini',
         difficulty: assessment.difficulty,
-        reasoningEffort: candidate.reasoningEffort,
+        reasoningEffort: candidate.thinkingLevel,
         estimatedCostUsd,
         isEstimatedCost: true,
         retryCount,
@@ -1009,26 +1070,40 @@ export class AIService {
         diag.errorCategory = 'client_disconnect';
         diag.finalState = 'cancelled';
         logDiagnostics(diag);
-        throw new StreamAttemptError('Request cancelled.', receivedFirstDelta, false, 'Request cancelled.', 'client_disconnect');
+        throw new StreamAttemptError(
+          'Request cancelled.',
+          receivedFirstDelta,
+          false,
+          'Request cancelled.',
+          'client_disconnect'
+        );
       }
 
       diag.errorCategory =
-        rawMessage === 'first_token_timeout' || rawMessage === 'stream_idle_timeout'
+        rawMessage === 'connect_timeout' ||
+        rawMessage === 'first_token_timeout' ||
+        rawMessage === 'stream_idle_timeout'
           ? rawMessage
           : classifyProviderError(rawMessage);
       diag.finalState = 'failed';
       logDiagnostics(diag);
-      console.error(`[${candidate.provider} error]`, diag.errorCategory, rawMessage.substring(0, 200));
+      console.error('[gemini error]', diag.errorCategory, rawMessage.substring(0, 200));
 
       const userMsg =
-        rawMessage === 'first_token_timeout' || rawMessage === 'stream_idle_timeout'
+        rawMessage === 'connect_timeout' ||
+        rawMessage === 'first_token_timeout' ||
+        rawMessage === 'stream_idle_timeout'
           ? 'The AI took too long to respond. Please try again.'
           : friendlyError(rawMessage);
 
       throw new StreamAttemptError(
         rawMessage,
         receivedFirstDelta,
-        !receivedFirstDelta && !clientDisconnected && !res.writableEnded,
+        !receivedFirstDelta &&
+          !clientDisconnected &&
+          !res.writableEnded &&
+          diag.errorCategory !== 'auth_error' &&
+          diag.errorCategory !== 'quota_exceeded',
         userMsg,
         diag.errorCategory
       );
@@ -1038,7 +1113,7 @@ export class AIService {
     }
   }
 
-  // ── Non-streaming ─────────────────────────────────────────────────────────
+  // ── Gemini Multimodal Image Extraction (for RAG + Unreadable Guard) ───────
 
   async interpretImageQuestion(
     parsedImage: ParsedImage,
@@ -1047,11 +1122,22 @@ export class AIService {
     classLevel: number,
     externalSignal?: AbortSignal
   ): Promise<string | null> {
+    const providers = getAvailableProviders();
+    const platformSettings = await getPlatformAiSettings();
+    if (
+      !providers.gemini ||
+      isGeminiDisabledForPilot(platformSettings) ||
+      isLocalOcrOnlyPilot(platformSettings) ||
+      !isProviderPermittedByPolicy('gemini', platformSettings)
+    ) {
+      return null;
+    }
+
     const promptText =
-      `Transcribe ONLY the visible question text, equations, values, and scientific topic keywords ` +
+      `Transcribe ONLY the clearly visible question text, equations, units, and scientific topic keywords ` +
       `from this Class ${classLevel} ${subjectName} image` +
       `${userPrompt ? ` (student note: "${userPrompt.slice(0, 200)}")` : ''}. ` +
-      `Do NOT solve it and do NOT guess unreadable characters. If unreadable or non-academic, reply UNREADABLE.`;
+      `Do NOT solve it and do NOT guess unreadable characters. If the photo is too blurry, blank, or non-academic, reply UNREADABLE.`;
 
     const controller = new AbortController();
     const onExtAbort = () => controller.abort();
@@ -1059,51 +1145,31 @@ export class AIService {
     const timer = setTimeout(() => controller.abort(), 15_000);
 
     try {
-      const platformSettings = await getPlatformAiSettings();
-      if (isLocalOcrOnlyPilot(platformSettings) || isGeminiDisabledForPilot(platformSettings)) {
-        // Local PaddleOCR pilot strictly prohibits external cloud vision / OCR fallback
-        return null;
+      const ai = this.createGeminiClient();
+      const model =
+        process.env.GEMINI_MODEL?.trim() || platformSettings.activeModel || 'gemini-3.5-flash-lite';
+      const response = await ai.models.generateContent({
+        model,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              { inlineData: { mimeType: parsedImage.mimeType, data: parsedImage.data } },
+              { text: promptText },
+            ],
+          },
+        ],
+        config: {
+          temperature: 0.1,
+          maxOutputTokens: 250,
+          abortSignal: controller.signal,
+          httpOptions: { timeout: 15_000 },
+        },
+      });
+      const text = (response.text || '').trim();
+      if (text && !/^unreadable\b/i.test(text)) {
+        return text;
       }
-      const providers = getAvailableProviders();
-      const preferred = (process.env.AI_PROVIDER || 'auto').toLowerCase();
-      const customSupportsVision = (process.env.CUSTOM_LLM_SUPPORTS_VISION || 'false').toLowerCase() === 'true';
-      const blockGeminiChatFallback = platformSettings.blockGeminiChatFallback ?? true;
-
-      const order: Array<'openai' | 'custom_openai'> = ['openai', 'custom_openai'];
-
-      for (const provider of order) {
-        if (!isProviderPermittedByPolicy(provider)) continue;
-
-        if (
-          (provider === 'openai' && providers.openai) ||
-          (provider === 'custom_openai' && providers.customOpenAI && customSupportsVision)
-        ) {
-          const client = createOpenAICompatibleClient(provider, 15_000);
-          const model =
-            provider === 'custom_openai'
-              ? process.env.CUSTOM_LLM_MODEL_MEDIUM || process.env.CUSTOM_LLM_MODEL || 'gpt-4o-mini'
-              : process.env.OPENAI_MODEL_MEDIUM || process.env.OPENAI_MODEL || 'gpt-4o-mini';
-          const response = await client.chat.completions.create(
-            buildOpenAIChatParams({
-              provider,
-              model,
-              messages: [
-                {
-                  role: 'user',
-                  content: buildOpenAIMultimodalUserContent(promptText, true, parsedImage),
-                },
-              ],
-              stream: false,
-              maxTokensOverride: 250,
-              platformSettings: { temperature: 0.1 },
-            }),
-            { signal: controller.signal }
-          );
-          const text = (response.choices[0]?.message?.content || '').trim();
-          if (text && !/^unreadable\b/i.test(text)) return text;
-        }
-      }
-
       return null;
     } catch {
       return null;
@@ -1117,18 +1183,8 @@ export class AIService {
     opts: Omit<AIRequestOptions, 'imageBase64' | 'onBeforeEnd'> & { maxTokens?: number }
   ): Promise<string> {
     if (this.isDemo) {
-      return '[DEMO] Add OPENAI_API_KEY (or CUSTOM_LLM_API_KEY) to apps/backend/.env for real AI.';
+      return '[DEMO] Add GEMINI_API_KEY to apps/backend/.env for real Google Gemini AI responses.';
     }
-
-    const plan = buildRoutingPlan({
-      newMessage: opts.newMessage,
-      explanationMode: opts.explanationMode,
-      subjectName: opts.subjectName,
-      classLevel: opts.classLevel,
-      hasImage: false,
-      language: opts.language,
-      historyCount: opts.conversationHistory.length,
-    });
 
     const systemPrompt = buildSystemPrompt({
       classLevel: opts.classLevel,
@@ -1141,27 +1197,36 @@ export class AIService {
       syllabusNote: opts.syllabusNote,
     });
 
+    const plan = buildRoutingPlan({
+      newMessage: opts.newMessage,
+      explanationMode: opts.explanationMode,
+      subjectName: opts.subjectName,
+      classLevel: opts.classLevel,
+      hasImage: false,
+      language: opts.language,
+      historyCount: opts.conversationHistory.length,
+    });
+
+    const ai = this.createGeminiClient();
+    const contents = buildGeminiContents({
+      history: opts.conversationHistory,
+      userText: opts.newMessage,
+      parsedImage: null,
+    });
+
     for (const candidate of plan.candidates) {
       try {
-        if (candidate.provider === 'gemini') continue;
-
-        const providerKind = candidate.provider === 'custom_openai' ? 'custom_openai' : 'openai';
-        const client = createOpenAICompatibleClient(providerKind);
-        const response = await client.chat.completions.create(
-          buildOpenAIChatParams({
-            provider: providerKind,
-            model: candidate.model,
-            messages: [
-              { role: 'system', content: systemPrompt },
-              ...opts.conversationHistory.map((h) => ({ role: h.role, content: h.content })),
-              { role: 'user', content: opts.newMessage },
-            ],
-            stream: false,
-            maxTokensOverride: opts.maxTokens ?? 2000,
-            platformSettings: { temperature: 0.5 },
-          })
-        );
-        const text = response.choices[0]?.message?.content;
+        const response = await ai.models.generateContent({
+          model: candidate.model,
+          contents,
+          config: {
+            systemInstruction: systemPrompt,
+            temperature: 0.4,
+            maxOutputTokens: Math.min(opts.maxTokens ?? 1500, 2048),
+            httpOptions: { timeout: GEMINI_HTTP_TIMEOUT_MS },
+          },
+        });
+        const text = (response.text || '').trim();
         if (text) return text;
       } catch {
         continue;

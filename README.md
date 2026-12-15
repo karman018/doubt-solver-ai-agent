@@ -1,149 +1,128 @@
 # DoubtSolver AI 🧪⚛️📐🧬
 
-**Your Personal AI Science Tutor** — An intelligent tutoring platform for GSEB Class 11 & 12 students.
+**DoubtSolver AI** is an AI-powered Class 11 & 12 Science tutor (Physics, Chemistry, Mathematics, and Biology) built as an **academic and portfolio full-stack project** using **React, TypeScript, Express, Supabase, and Google Gemini (`@google/genai`)**.
 
-> AI-powered explanations for Physics, Chemistry, Mathematics, and Biology aligned to the GSEB/NCERT curriculum.
+> [!NOTE]
+> This repository is configured for **academic and portfolio demonstration** powered directly by **Google Gemini** (`GEMINI_API_KEY` on the backend), supporting both **text doubts** and **photo/image doubts** in **English, Gujarati, Hindi, and Roman Gujarati**. It can run either with live **Supabase Auth + PostgreSQL (`pgvector`)** or zero-setup **In-Memory Demo Mode** locally.
 
 ---
 
-## Quick Start (Windows)
+## Key Features
 
-### Prerequisites
-- Node.js v18+ (you have v24 ✓)
-- npm v8+
+- **Text & Photo Doubt Solving:** Students ask Science doubts by typing or uploading question photos (`JPEG`, `PNG`, `WebP`, up to 5 MB) processed via **Google Gemini Multimodal Vision** on the backend.
+- **Step-by-Step Pedagogical Explanations:** Five modes (`Detailed`, `Simple`, `Step-by-Step`, `Exam Format`, `Practice Q`) with **KaTeX** LaTeX math equation rendering.
+- **Multilingual Support:** Seamless question answering in **English**, **Gujarati (ગુજરાતી)**, **Hindi (हिंदी)**, and **Roman Gujarati**.
+- **Real-Time Streaming (SSE):** Server-Sent Events stream Gemini responses chunk-by-chunk with phase timeouts, client abort support, retry/edit drafts, and truncated answer continuation.
+- **Authentication & History:** Student **Sign In / Sign Up**, persistent conversation history, saved answers, and role dashboards.
+- **Optional NCERT Curriculum Retrieval (RAG):** Supports textbook PDF extraction, chunking, and 768-dim `gemini-embedding-001` similarity search when PostgreSQL `pgvector` is connected; automatically falls back to honest general-AI mode without blocking chat if no RAG database is attached.
+- **Running-Cost Safeguards:** Per-user hourly rate limiting (`30/hr`), daily question/token limits, conservative output token limits (`<= 2048`), bounded single retry on transient errors, and optional short-TTL response caching.
 
-### 1. Clone / Open in VS Code
-The project is already open in your workspace.
+---
 
-### 2. Install all dependencies
+## Technology Stack
+
+| Layer | Technologies |
+| :--- | :--- |
+| **Frontend** | React 18, TypeScript, Vite 6, Tailwind CSS, Zustand, TanStack Query, KaTeX |
+| **Backend** | Node.js (>= 22.13), Express, TypeScript, Zod, `express-rate-limit` |
+| **AI Provider** | Google Gemini API via official `@google/genai` SDK (`gemini-3.5-flash-lite`, `gemini-2.5-flash-lite`, `gemini-embedding-001`) |
+| **Database & Auth** | Supabase (PostgreSQL + `pgvector` + Auth + Storage) with built-in local Demo Mode fallback |
+| **Testing & CI** | Vitest, Supertest, TypeScript compiler, GitHub Actions |
+
+---
+
+## Google Gemini Integration Architecture
+
+```text
+Student (React UI)
+   │  Text / Image (JPEG, PNG, WebP) + Subject + Mode + Language
+   ▼
+Express Backend (/api/v1/conversations/:id/messages)
+   ├─ 1. Auth + Zod Validation + Image Magic-Byte Check + Rate Limits
+   ├─ 2. Optional NCERT RAG Lookup (gemini-embedding-001 @ 768 dims -> pgvector)
+   │     └─ Gracefully falls back to general AI if RAG is unavailable
+   ├─ 3. Response Cache Check (short TTL for stateless definition queries)
+   └─ 4. @google/genai (GEMINI_API_KEY server-side only)
+         ├─ Multimodal Vision parts (inlineData) for uploaded photos
+         ├─ System prompt (curriculum + language + LaTeX formatting rules)
+         └─ SSE Stream -> Persists Chat History -> Frontend KaTeX Render
+```
+
+### How Text & Image Workflows Work
+- **Text Questions:** Validated, enriched with Class 11/12 subject context and optional textbook snippets, streamed from Gemini (`gemini-3.5-flash-lite` default), and saved to conversation history.
+- **Image Questions:** Uploaded files undergo MIME + magic-byte + 5 MB validation, attach securely as base64 `inlineData` parts to `@google/genai`, and extract/solve visible equations without guessing blurry/unreadable photos (`reply UNREADABLE` guard for RAG extraction).
+
+---
+
+## Local Setup Instructions (Windows PowerShell)
+
+### 1. Prerequisites
+- **Node.js `>= 22.13`** (Node 24 LTS recommended)
+- **npm**
+- *(Optional)* A **Supabase** project for persistent Auth/DB/RAG (skip to use built-in In-Memory Demo Auth & DB)
+
+### 2. Clone & Install Dependencies
 ```powershell
-cd "c:\Users\karma\OneDrive\Desktop\doubt solver ai"
+git clone https://github.com/karman018/doubt-solver-ai-agent.git
+cd doubt-solver-ai-agent
 npm install
 ```
 
-### 3. Configure environment
-Backend reads `.env.example` keys into `apps/backend/.env`:
-- `SUPABASE_URL` + `SUPABASE_PUBLISHABLE_KEY` (or legacy `SUPABASE_ANON_KEY`) + `SUPABASE_SECRET_KEY` (or legacy `SUPABASE_SERVICE_ROLE_KEY`; leave blank only in local non-production demo mode)
-- `GEMINI_API_KEY` + `GEMINI_MODEL` (default: `gemini-3.5-flash-lite`; leave blank for `[DEMO MODE]` AI responses)
+### 3. Obtain a Google Gemini API Key
+1. Sign in to **Google AI Studio**: `https://aistudio.google.com/apikey`
+2. Click **Create API Key** and copy your key (`AIza...`).
+3. Keep the key **strictly backend-only** (`apps/backend/.env`) — never put it in `apps/frontend/` or commit `.env` to Git.
 
-### 4. Start the backend
+### 4. Configure Backend Environment
+```powershell
+Copy-Item .env.example apps\backend\.env
+```
+Open `apps\backend\.env` and configure:
+```env
+PORT=4000
+NODE_ENV=development
+FRONTEND_URL=http://localhost:5173
+
+# Required for live Gemini AI (leave blank for Demo AI responses)
+GEMINI_API_KEY=your-gemini-api-key-here
+GEMINI_MODEL=gemini-3.5-flash-lite
+GEMINI_FALLBACK_MODEL=gemini-2.5-flash-lite
+GEMINI_EMBEDDING_MODEL=gemini-embedding-001
+GEMINI_THINKING_LEVEL=LOW
+
+# Optional Supabase (leave blank for local Demo DB/Auth)
+SUPABASE_URL=
+SUPABASE_PUBLISHABLE_KEY=
+SUPABASE_SECRET_KEY=
+```
+
+### 5. Run Backend and Frontend
+Start backend (`http://localhost:4000`) and frontend (`http://localhost:5173`) together:
+```powershell
+npm run dev
+```
+Or run separately in two terminals:
 ```powershell
 npm run dev:backend
-# Runs on http://localhost:4000
-```
-
-### 5. Start the frontend (new terminal)
-```powershell
 npm run dev:frontend
-# Opens on http://localhost:5173
 ```
 
-### 6. Open browser
-Go to **http://localhost:5173**
-
-### Demo Login Credentials
-| Role | Email | Password |
-|------|-------|----------|
-| Student | student@demo.school | demo1234 |
-| Teacher | teacher@demo.school | demo1234 |
-| Admin | admin@demo.school | demo1234 |
+Open **`http://localhost:5173`** in your browser.
+- You can create a student account via **Student Sign Up**, or in Demo Mode sign in with `student@demo.school` / `demo1234`.
 
 ---
 
-## Demo Mode
+## Verification & Tests
 
-When `GEMINI_API_KEY` (and `OPENAI_API_KEY`) is not set, AI responses run in **Demo Mode** (`[DEMO MODE]`). When `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` are not set, auth and storage run in **In-Memory Demo Mode**:
-- Authentication works with the demo accounts above (disabled when `NODE_ENV=production`)
-- Conversations are stored in memory (reset on server restart)
-- The UI is fully functional to demonstrate the experience
-
----
-
-## Project Structure
-
-```
-doubt-solver-ai/
-├── apps/
-│   ├── frontend/          # React + Vite + Tailwind + shadcn/ui
-│   │   └── src/
-│   │       ├── pages/     # LoginPage, DashboardPage, ChatPage, etc.
-│   │       ├── components/# MessageBubble, ChatInput, Sidebar, etc.
-│   │       ├── store/     # Zustand: authStore, chatStore
-│   │       └── services/  # api.ts (axios client + SSE streaming)
-│   └── backend/           # Express + TypeScript
-│       └── src/
-│           ├── routes/    # auth, conversations, messages, subjects, saved
-│           ├── controllers/
-│           ├── services/ai/ # AI orchestration, prompt builder
-│           ├── middleware/ # auth, role, validate, ratelimit
-│           ├── demo/      # In-memory demo data
-│           └── tests/     # Vitest + Supertest
-└── packages/
-    └── shared/            # TypeScript types shared between frontend/backend
-```
-
----
-
-## Running Tests
-
+Run full TypeScript checks, production builds, and automated Vitest suites (uses mocked/demo AI when `GEMINI_API_KEY` is unset):
 ```powershell
-# Full workspace verification (shared build + backend/frontend typecheck & build + all Vitest suites)
 npm run verify
-
-# Or run individual workspace test suites:
-npm run test --workspace=apps/backend
-npm run test --workspace=apps/frontend
 ```
 
-**Latest verified test run: `112/112` passed** (`105` backend tests across `9` suites + `7` frontend tests in offline/demo test mode). See [`TEST_REPORT.md`](TEST_REPORT.md) and [`REMAINING_BLOCKERS.md`](REMAINING_BLOCKERS.md) for staging & content status.
-
 ---
 
-## Tech Stack
-
-| Layer | Technology |
-|-------|-----------|
-| Frontend | React 18, TypeScript, Vite, Tailwind CSS |
-| UI Components | shadcn/ui (Radix primitives) |
-| Math Rendering | KaTeX via rehype-katex |
-| Markdown | react-markdown + remark-math |
-| State | TanStack Query + Zustand |
-| Backend | Node.js, Express, TypeScript |
-| Validation | Zod |
-| Auth | Supabase Auth (JWT) |
-| Database | Supabase PostgreSQL + pgvector (Phase 2) |
-| AI | Google Gemini API (`@google/genai`, server-side only) + optional OpenAI fallback |
-| Streaming | Server-Sent Events (SSE) |
-
----
-
-## Development Phases
-
-| Phase | Status | Description |
-|-------|--------|-------------|
-| **Phase 1** | ✅ **Complete** | Auth, Chat, Subject/Chapter, AI, History, Saved |
-| **Phase 2** | ✅ **Complete** | NCERT/GSEB RAG + PDF/TXT/MD upload + Image analysis + Multilingual (Gujarati Unicode & Roman Gujarati) |
-| **Phase 3** | ✅ **Complete (Single-School Pilot)** | Teacher portal (RAG docs, flagged Q&A review, anonymized insights) + School Admin control plane + 200-question Benchmark |
-| Phase 4 | 🔄 **Stabilized (Staging Migration 005 Pending Approval)** | RLS hardening (`004`–`005`), automatic zero-restart RAG lifecycle, school/student quotas, and Gyanmanjari Vidyapith pilot readiness |
-
----
-
-## Supabase Database Migrations
-
-Apply `001_initial.sql` through `005_stabilization_rag_quotas.sql` in `apps/backend/src/db/migrations/` in exact order in the Supabase SQL Editor. See [`OPERATOR_SETUP.md`](OPERATOR_SETUP.md) for the complete runbook.
-
----
-
-## Security Notes
-
-- `GEMINI_API_KEY` (and optional `OPENAI_API_KEY`) are **server-side only** — never sent to the browser
-- JWT verified on every protected request
-- School ID enforced on all data queries, attachments, and RAG document/chunk retrieval
-- Rate limiting: 30 AI requests/student/hour
-- Input validation via Zod on all endpoints
-
----
-
-## License
-
-Proprietary — DoubtSolver AI. Built for GSEB schools, Gujarat, India.
+## Known Limitations
+- **Academic / Portfolio Scope:** Configured for single-project / demonstration usage rather than paid multi-school SaaS deployment.
+- **Gemini Free Tier Limits:** Google AI Studio free tier imposes per-minute / per-day request limits (`429 RESOURCE_EXHAUSTED`); the app surfaces clear retry messages rather than billing automatically.
+- **Optional NCERT RAG:** Textbook citations require Supabase `pgvector` migrations (`001`–`013`) and indexed school documents; without Supabase/documents, answers cleanly display a `"General AI explanation (not textbook-checked)"` notice.
+- **Optional Local OCR:** `apps/backend/scripts/paddle_ocr_worker.py` remains an optional fallback disabled by default (`PILOT_LOCAL_OCR_ONLY=false`) because Gemini handles uploaded question images natively via multimodal vision.

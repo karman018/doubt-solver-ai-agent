@@ -237,10 +237,10 @@ describe('Local PaddleOCR Photo Flow & Zero-Gemini Pilot Controls', () => {
     expect(typedRes.text).toContain('"finishReason":"STOP"');
   });
 
-  it('prevents Gemini usage across answers, image interpretation, embeddings, and fallback unless reversed by config', async () => {
+  it('respects explicit PILOT_GEMINI_DISABLED=true & PILOT_LOCAL_OCR_ONLY=true opt-out toggle', async () => {
     process.env.GEMINI_API_KEY = 'synthetic-gemini-key';
-    delete process.env.OPENAI_API_KEY;
-    delete process.env.CUSTOM_AI_API_KEY;
+    process.env.PILOT_GEMINI_DISABLED = 'true';
+    process.env.PILOT_LOCAL_OCR_ONLY = 'true';
 
     expect(isGeminiDisabledForPilot()).toBe(true);
     expect(isLocalOcrOnlyPilot()).toBe(true);
@@ -260,7 +260,6 @@ describe('Local PaddleOCR Photo Flow & Zero-Gemini Pilot Controls', () => {
       provider: 'local',
     });
 
-    // Cloud vision question interpreter must never run under localOcrOnly / pilotGeminiDisabled
     const cloudVisionResult = await aiService.interpretImageQuestion(
       { data: 'ZmFrZQ==', mimeType: 'image/png', byteLength: 4 },
       '',
@@ -268,21 +267,19 @@ describe('Local PaddleOCR Photo Flow & Zero-Gemini Pilot Controls', () => {
       12
     );
     expect(cloudVisionResult).toBeNull();
-
-    // Gemini SDK and runtime execution paths remain permanently removed even if toggled in env
-    process.env.PILOT_GEMINI_DISABLED = 'false';
-    expect(isGeminiDisabledForPilot()).toBe(true);
-    expect(isProviderPermittedByPolicy('gemini')).toBe(false);
   });
 
-  it('strips student images from cloud OpenAI requests under localOcrOnly and emits explicit error when live non-Gemini provider is missing', async () => {
-    process.env.OPENAI_API_KEY = 'synthetic-openai-key';
+  it('sends uploaded images directly to Gemini multimodal stream when default localOcrOnly=false', async () => {
+    process.env.GEMINI_API_KEY = 'AIzaSySyntheticGeminiVisionKey';
+    process.env.PILOT_LOCAL_OCR_ONLY = 'false';
+    process.env.PILOT_GEMINI_DISABLED = 'false';
+
     const svc = aiService as unknown as {
-      streamOpenAIAttempt: (...args: unknown[]) => Promise<unknown>;
+      streamGeminiAttempt: (...args: unknown[]) => Promise<unknown>;
     };
 
     const observedParsedImages: unknown[] = [];
-    const openaiSpy = vi.spyOn(svc, 'streamOpenAIAttempt').mockImplementation(async (...args: unknown[]) => {
+    const geminiSpy = vi.spyOn(svc, 'streamGeminiAttempt').mockImplementation(async (...args: unknown[]) => {
       const opts = args[0] as { onBeforeEnd?: (aiRes: unknown) => Promise<void> | void };
       const res = args[1] as { write: (s: string) => void; end: () => void };
       const parsedImage = args[2];
@@ -323,16 +320,15 @@ describe('Local PaddleOCR Photo Flow & Zero-Gemini Pilot Controls', () => {
         imageBase64: buildClearPhysicsChargesPng(),
       });
     expect(confirmedRes.status).toBe(200);
-    expect(confirmedRes.text).toContain('"provider":"openai"');
-    expect(openaiSpy).toHaveBeenCalledTimes(1);
-    expect(observedParsedImages).toEqual([null]);
+    expect(confirmedRes.text).toContain('"provider":"gemini"');
+    expect(geminiSpy).toHaveBeenCalledTimes(1);
+    expect(observedParsedImages[0]).toBeTruthy();
 
-    openaiSpy.mockRestore();
+    geminiSpy.mockRestore();
 
-    // In non-test mode, unavailability of OpenAI/custom provider MUST NOT serve Demo Mode when Gemini is disabled
-    process.env.NODE_ENV = 'development';
-    delete process.env.OPENAI_API_KEY;
-    delete process.env.CUSTOM_AI_API_KEY;
+    // Under REQUIRE_LIVE_AI=true without GEMINI_API_KEY, streamResponse emits clear auth error
+    process.env.REQUIRE_LIVE_AI = 'true';
+    delete process.env.GEMINI_API_KEY;
     expect(aiService.isDemo).toBe(true);
 
     const writtenChunks: string[] = [];
@@ -369,9 +365,10 @@ describe('Local PaddleOCR Photo Flow & Zero-Gemini Pilot Controls', () => {
         },
         fakeRes as never
       )
-    ).rejects.toThrow(/No live non-Gemini AI provider/i);
-    expect(writtenChunks.join('')).toContain('Gemini is disabled');
+    ).rejects.toThrow(/GEMINI_API_KEY/i);
+    expect(writtenChunks.join('')).toContain('GEMINI_API_KEY');
     expect(writtenChunks.join('')).not.toContain('[DEMO]');
+    delete process.env.REQUIRE_LIVE_AI;
   });
 
   it('never mixes Gemini 768-dim vectors with non-Gemini vectors in RAG retrieval', async () => {

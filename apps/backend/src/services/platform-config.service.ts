@@ -43,14 +43,14 @@ export function getProviderKeyStatus() {
   const localOcrAvailable =
     fs.existsSync(ocrScript) &&
     (ocrPython.includes('.venv-ocr') || fs.existsSync(ocrPython));
-  const customConfigured =
-    isConfiguredApiKey(process.env.CUSTOM_LLM_API_KEY) &&
-    isConfiguredApiKey(process.env.CUSTOM_LLM_BASE_URL);
+  const customConfigured = false;
+  const geminiKeyReady = isConfiguredApiKey(process.env.GEMINI_API_KEY);
+  const geminiDisabled = isGeminiDisabledForPilot();
 
   return {
-    geminiConfigured: isConfiguredApiKey(process.env.GEMINI_API_KEY),
-    geminiDisabledByPilot: isGeminiDisabledForPilot(),
-    openaiConfigured: isConfiguredApiKey(process.env.OPENAI_API_KEY),
+    geminiConfigured: geminiKeyReady,
+    geminiDisabledByPilot: geminiDisabled,
+    openaiConfigured: false,
     claudeOrCustomConfigured: customConfigured,
     customEndpointConfigured: customConfigured,
     embeddingProvider: embedMeta.provider,
@@ -103,15 +103,15 @@ function mapSupabaseAiRow(row: Record<string, unknown>): PlatformAiSettings {
     blockGeminiChatFallback:
       easyCfg.blockGeminiChatFallback !== undefined
         ? Boolean(easyCfg.blockGeminiChatFallback)
-        : true,
+        : false,
     pilotGeminiDisabled:
       easyCfg.pilotGeminiDisabled !== undefined
         ? Boolean(easyCfg.pilotGeminiDisabled)
-        : true,
+        : false,
     localOcrOnly:
       easyCfg.localOcrOnly !== undefined
         ? Boolean(easyCfg.localOcrOnly)
-        : true,
+        : false,
     disableHardEscalation:
       easyCfg.disableHardEscalation !== undefined
         ? Boolean(easyCfg.disableHardEscalation)
